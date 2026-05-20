@@ -641,6 +641,7 @@ class OmniServeCommand(CLISubcommand):
             action="store_true",
             help="Enable layerwise (blockwise) offloading on DiT modules.",
         )
+<<<<<<< HEAD
         omni_config_group.add_argument(
             "--enable-distributed-layerwise-offload",
             action="store_true",
@@ -665,6 +666,17 @@ class OmniServeCommand(CLISubcommand):
             action="store_false",
             help="Disable AllGather: each rank loads full weights independently.",
         )
+=======
+
+        # For models with external prompt upscalers
+        omni_config_group.add_argument(
+            "--enable-external-prompt-upscaler",
+            action="store_true",
+            help="Allow lazy-loading external prompt upscaler models (e.g., ERNIE PE). "
+            "Required for use_prompt_upscaling to work on models with external upscalers.",
+        )
+
+>>>>>>> 081ad3ef (expose flag and add to default eng)
         # Video model parameters (e.g., Wan2.2) - engine-level
         omni_config_group.add_argument(
             "--boundary-ratio",
