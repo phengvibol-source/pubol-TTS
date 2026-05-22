@@ -14,7 +14,7 @@ import multiprocessing as mp
 import os
 import time
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from vllm.logger import init_logger
@@ -50,6 +50,9 @@ class ReplicaInitPlan:
     omni_kv_connector: tuple[dict[str, Any] | None, str | None, str | None]
     stage_vllm_config: Any | None = None
     executor_class: type | None = None
+    diffusion_config: Any | None = None
+    """Pre-built ``OmniDiffusionConfig`` for diffusion stages.  When set,
+    diffusion init uses this instead of rebuilding from ``stage_cfg.engine_args``."""
 
 
 @dataclass
@@ -61,61 +64,26 @@ class LogicalStageInitPlan:
     replicas: list[ReplicaInitPlan]
 
 
-@dataclass
-class StageRemoteFactoryContext:
-    """Per-stage context cached by AsyncOmniEngine for dynamic replica attach.
+@dataclass(frozen=True)
+class ReplicaInitCfgRuntime:
+    """Minimal per-replica runtime info (used instead of OmegaConf roundtrip)."""
 
-    Populated once during ``_bootstrap_orchestrator`` from the per-stage
-    init plans. ``_build_remote_replica`` consumes it to construct the
-    right head-side stage client when a headless replica registers.
+    devices: str | None = None
+
+
+@dataclass(frozen=True)
+class ReplicaInitCfg:
+    """Named stub config for replica launch in the unified config path.
+
+    Replaces an anonymous ``type("_ReplicaCfg", ...)()`` call with a proper
+    dataclass that is visible to type-checkers and debuggers.  Provides the
+    attributes that ``_serialize_stage_config`` and single-stage registration
+    need without depending on OmegaConf.
     """
 
     stage_id: int
     stage_type: str
-    stage_cfg: Any
-    base_metadata: Any
-    # LLM-only fields:
-    vllm_config: Any | None = None
-    executor_class: type | None = None
-    # Diffusion-only fields:
-    diffusion_batch_size: int = 1
-
-
-def capture_stage_factory_contexts(
-    stage_plans: Sequence[LogicalStageInitPlan],
-    diffusion_batch_size: int,
-) -> dict[int, StageRemoteFactoryContext]:
-    """Snapshot per-stage construction context for dynamic replica attach.
-
-    Called once after ``_initialize_stages`` finishes. The captured
-    context holds everything ``_build_remote_replica`` needs to build a
-    fresh head-side client when a new headless replica registers
-    (vllm_config / executor_class for LLM, batch_size for diffusion,
-    plus the base stage metadata).
-
-    Per-replica fields like ``replica_id`` are filled in at build time,
-    not at capture time.
-    """
-    contexts: dict[int, StageRemoteFactoryContext] = {}
-    for plan in stage_plans:
-        if not plan.replicas:
-            # Stage was declared but has zero replicas locally; we still
-            # want to be able to attach incoming headless ones, so use
-            # the stage_cfg-derived context if any replica plan exists.
-            continue
-        template = plan.replicas[0]
-        stage_id = int(plan.configured_stage_id)
-        stage_type = template.metadata.stage_type or "llm"
-        contexts[stage_id] = StageRemoteFactoryContext(
-            stage_id=stage_id,
-            stage_type=stage_type,
-            stage_cfg=template.stage_cfg,
-            base_metadata=template.metadata,
-            vllm_config=template.stage_vllm_config,
-            executor_class=template.executor_class,
-            diffusion_batch_size=diffusion_batch_size,
-        )
-    return contexts
+    runtime: ReplicaInitCfgRuntime = field(default_factory=ReplicaInitCfgRuntime)
 
 
 def _resolve_model_to_local_path(model: str) -> str:
@@ -477,59 +445,32 @@ def split_devices_for_replicas(
     """Split a devices string into per-replica subsets.
 
     When ``num_replicas`` is 1, returns ``[devices_str]`` unchanged.
-    Otherwise, two YAML shapes are accepted:
+    Otherwise, the total number of device IDs must equal
+    ``num_replicas * tp_size``; each replica gets ``tp_size`` consecutive
+    device IDs.
 
-    1. **Legacy / pool mode** — ``len(devices) == num_replicas * tp_size``:
-       the string enumerates the full per-stage pool. Each replica gets
-       ``tp_size`` consecutive entries. The values are logical indices
-       into the launcher's ``CUDA_VISIBLE_DEVICES``.
+    Example::
 
-       ``split_devices_for_replicas("1,2,3,4", 2, 2, 1) → ["1,2", "3,4"]``
-
-    2. **Template mode** — ``len(devices) == tp_size``: the YAML declares
-       a single per-replica template (the same shape one replica would
-       use), and is **dp-independent**. Each replica r gets the offsets
-       ``[r*tp_size + a for a in template]`` of the launcher's
-       ``CUDA_VISIBLE_DEVICES``. The template's entries must lie in
-       ``[0, tp_size)``.
-
-       ``split_devices_for_replicas("0,1", 2, 2, 1) → ["0,1", "2,3"]``
-       ``split_devices_for_replicas("0,1", 4, 2, 1) → ["0,1", "2,3", "4,5", "6,7"]``
-
-       This lets the same ``devices: "0,1"`` YAML work for any
-       ``--omni-dp-size-local``: the launcher's CVD scales, the YAML
-       does not.
-
-    Any other length raises ``ValueError`` (the two modes are
-    length-disjoint for ``num_replicas > 1``).
+        split_devices_for_replicas("1,2,3,4", num_replicas=2, tp_size=2, stage_id=1)
+        # → ["1,2", "3,4"]
     """
     if num_replicas <= 1 or devices_str is None:
         return [devices_str] if devices_str is not None else [devices_str]
 
     device_list = [d.strip() for d in devices_str.split(",") if d.strip()]
+    required = num_replicas * tp_size
+    if len(device_list) != required:
+        raise ValueError(
+            f"Stage {stage_id}: num_replicas={num_replicas}, "
+            f"tensor_parallel_size={tp_size} requires "
+            f"{required} devices, got {len(device_list)}: {devices_str}"
+        )
 
-    if len(device_list) == num_replicas * tp_size:
-        return [",".join(device_list[r * tp_size : (r + 1) * tp_size]) for r in range(num_replicas)]
-
-    if len(device_list) == tp_size:
-        try:
-            offsets = [int(a) for a in device_list]
-        except ValueError as e:
-            raise ValueError(f"Stage {stage_id}: template-mode devices must be ints, got {devices_str!r}") from e
-        bad = [a for a in offsets if not (0 <= a < tp_size)]
-        if bad:
-            raise ValueError(
-                f"Stage {stage_id}: template-mode device offset(s) {bad} "
-                f"out of range [0, {tp_size}); devices={devices_str!r}"
-            )
-        return [",".join(str(r * tp_size + a) for a in offsets) for r in range(num_replicas)]
-
-    raise ValueError(
-        f"Stage {stage_id}: devices={devices_str!r} has {len(device_list)} id(s); "
-        f"need either {tp_size} (template, dp-independent) or "
-        f"{num_replicas * tp_size} (pool / legacy). "
-        f"num_replicas={num_replicas}, tensor_parallel_size={tp_size}."
-    )
+    result: list[str] = []
+    for r in range(num_replicas):
+        chunk = device_list[r * tp_size : (r + 1) * tp_size]
+        result.append(",".join(chunk))
+    return result
 
 
 def get_stage_tp_size(stage_cfg: Any) -> int:
@@ -563,18 +504,8 @@ def get_stage_devices_per_replica(stage_cfg: Any) -> int:
 
 def compute_replica_layout(
     stage_configs: Sequence[Any],
-    *,
-    allow_zero: bool = False,
 ) -> tuple[list[int], dict[int, list[str]]]:
     """Compute per-stage replica counts and device assignments.
-
-    Args:
-        stage_configs: per-stage config objects with a ``runtime`` sub-config
-            exposing ``num_replicas`` and ``devices``.
-        allow_zero: when True, ``num_replicas == 0`` is honored (used by
-            single-stage / head-distributed mode for non-self stages that
-            will be filled dynamically by remote registrations); when False
-            (default), the count is clamped to at least 1.
 
     Returns:
         replicas_per_stage: num_replicas per logical stage.
@@ -589,9 +520,7 @@ def compute_replica_layout(
             if hasattr(runtime_cfg, "get")
             else getattr(runtime_cfg, "num_replicas", 1)
         )
-        if num_replicas < 0:
-            raise ValueError(f"num_replicas must be >= 0, got {num_replicas}")
-        replicas_per_stage.append(num_replicas if allow_zero else max(1, num_replicas))
+        replicas_per_stage.append(max(1, num_replicas))
 
     replica_devices_map: dict[int, list[str]] = {}
     for stage_id, stage_cfg in enumerate(stage_configs):
@@ -786,41 +715,67 @@ def build_stage0_input_processor(stage_vllm_config: Any) -> InputProcessor:
     return input_processor
 
 
+def _extract_device_counts(config: Any) -> dict[str, int]:
+    """Extract per-dimension device counts from *config*.
+
+    Accepts:
+      - ``VllmConfig`` (LLM stages) — reads ``.parallel_config.tensor_parallel_size``
+      - ``OmniDiffusionConfig`` (diffusion stages) — reads ``.parallel_config.world_size``
+    """
+    pc = config.parallel_config
+
+    # DiffusionParallelConfig uses ``world_size`` as the total device count
+    if hasattr(pc, "world_size"):
+        ws = getattr(pc, "world_size", 1)
+        try:
+            ws = max(1, int(ws))
+        except (TypeError, ValueError):
+            ws = 1
+        return {
+            "tensor_parallel_size": ws,
+            "pipeline_parallel_size": 1,
+            "data_parallel_size": 1,
+            "prefill_context_parallel_size": 1,
+            "sequence_parallel_size": 1,
+            "cfg_parallel_size": 1,
+        }
+
+    # VllmConfig: full parallel_config
+    return {
+        "tensor_parallel_size": getattr(pc, "tensor_parallel_size", 1) or 1,
+        "pipeline_parallel_size": getattr(pc, "pipeline_parallel_size", 1) or 1,
+        "data_parallel_size": getattr(pc, "data_parallel_size", 1) or 1,
+        "prefill_context_parallel_size": getattr(pc, "prefill_context_parallel_size", 1) or 1,
+        "sequence_parallel_size": getattr(pc, "sequence_parallel_size", 1) or 1,
+        "cfg_parallel_size": getattr(pc, "cfg_parallel_size", 1) or 1,
+    }
+
+
 def acquire_device_locks(
     stage_id: int,
-    engine_args_dict: dict[str, Any],
+    config: Any,
     stage_init_timeout: int,
 ) -> list[int]:
     """Acquire exclusive file locks on devices needed by this stage.
 
+    *config* may be any of:
+
+    - ``VllmConfig`` (LLM stages) — reads ``.parallel_config``
+    - ``OmniDiffusionConfig`` (diffusion stages) — reads ``.parallel_config.world_size``
+
     Returns list of lock file descriptors that must be released after init.
     """
+    counts = _extract_device_counts(config)
+
     lock_fds: list[int] = []
     try:
-        # Get parallel sizes
-        if "parallel_config" in engine_args_dict:
-            pc = engine_args_dict["parallel_config"]
-            tensor_parallel_size = pc.get("tensor_parallel_size", 1)
-            pipeline_parallel_size = pc.get("pipeline_parallel_size", 1)
-            data_parallel_size = pc.get("data_parallel_size", 1)
-            prefill_context_parallel_size = pc.get("prefill_context_parallel_size", 1)
-            sequence_parallel_size = pc.get("sequence_parallel_size", 1)
-            cfg_parallel_size = pc.get("cfg_parallel_size", 1)
-        else:
-            tensor_parallel_size = engine_args_dict.get("tensor_parallel_size", 1)
-            pipeline_parallel_size = engine_args_dict.get("pipeline_parallel_size", 1)
-            data_parallel_size = engine_args_dict.get("data_parallel_size", 1)
-            prefill_context_parallel_size = engine_args_dict.get("prefill_context_parallel_size", 1)
-            sequence_parallel_size = 1
-            cfg_parallel_size = 1
-
         num_devices_per_stage = (
-            tensor_parallel_size
-            * pipeline_parallel_size
-            * data_parallel_size
-            * prefill_context_parallel_size
-            * sequence_parallel_size
-            * cfg_parallel_size
+            counts["tensor_parallel_size"]
+            * counts["pipeline_parallel_size"]
+            * counts["data_parallel_size"]
+            * counts["prefill_context_parallel_size"]
+            * counts["sequence_parallel_size"]
+            * counts["cfg_parallel_size"]
         )
 
         # Get physical device IDs
@@ -849,12 +804,12 @@ def acquire_device_locks(
 
         logger.debug(
             "Parallel config: TP=%d, PP=%d, DP=%d, PCP=%d, SP=%d, CFG=%d; will lock %d devices: %s",
-            tensor_parallel_size,
-            pipeline_parallel_size,
-            data_parallel_size,
-            prefill_context_parallel_size,
-            sequence_parallel_size,
-            cfg_parallel_size,
+            counts["tensor_parallel_size"],
+            counts["pipeline_parallel_size"],
+            counts["data_parallel_size"],
+            counts["prefill_context_parallel_size"],
+            counts["sequence_parallel_size"],
+            counts["cfg_parallel_size"],
             num_devices_to_lock,
             devices_to_lock,
         )
@@ -925,23 +880,10 @@ def acquire_diffusion_device_locks(
 ) -> list[int]:
     """Acquire init locks for the GPU set used by a diffusion stage.
 
-    Diffusion stages express their device count via ``OmniDiffusionConfig``'s
-    ``parallel_config.world_size`` rather than the LLM-style
-    ``tensor_parallel_size`` knob, so adapt to the shape that
-    ``acquire_device_locks`` understands.
+    Delegates to :func:`acquire_device_locks` which now handles
+    ``OmniDiffusionConfig`` natively.
     """
-    parallel_config = getattr(od_config, "parallel_config", None)
-    world_size = getattr(parallel_config, "world_size", 1)
-    try:
-        world_size = max(1, int(world_size))
-    except (TypeError, ValueError):
-        world_size = 1
-
-    return acquire_device_locks(
-        stage_id,
-        {"tensor_parallel_size": world_size},
-        stage_init_timeout,
-    )
+    return acquire_device_locks(stage_id, od_config, stage_init_timeout)
 
 
 def load_omni_transfer_config_for_model(model: str, config_path: str | None) -> Any:

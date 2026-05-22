@@ -18,7 +18,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -33,21 +33,18 @@ from vllm.logger import init_logger
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.input_processor import InputProcessor
 
+from vllm_omni.config import VllmOmniConfig
 from vllm_omni.config.stage_config import strip_parent_engine_args
 from vllm_omni.diffusion.data import DiffusionParallelConfig, parse_attention_config
 from vllm_omni.diffusion.diffusion_engine import supports_audio_output
 from vllm_omni.diffusion.inline_stage_diffusion_client import InlineStageDiffusionClient
-from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient
+from vllm_omni.diffusion.stage_diffusion_client import StageDiffusionClient, create_diffusion_client
 from vllm_omni.diffusion.stage_diffusion_proc import (
     complete_diffusion_handshake,
     spawn_diffusion_proc,
 )
 from vllm_omni.distributed.omni_connectors.utils.initialization import (
     resolve_omni_kv_config_for_stage,
-)
-from vllm_omni.distributed.omni_coordinator import (
-    LoadBalancer,
-    build_load_balancer_factory,
 )
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.messages import (
@@ -57,7 +54,6 @@ from vllm_omni.engine.messages import (
     CollectiveRPCResultMessage,
     EngineQueueMessage,
     ErrorMessage,
-    RegisterRemoteReplicaMessage,
     ShutdownRequestMessage,
     StageSubmissionMessage,
 )
@@ -81,8 +77,9 @@ from vllm_omni.engine.stage_engine_startup import (
 )
 from vllm_omni.engine.stage_init_utils import (
     LogicalStageInitPlan,
+    ReplicaInitCfg,
+    ReplicaInitCfgRuntime,
     ReplicaInitPlan,
-    StageRemoteFactoryContext,
     _inject_inferred_kv_tp_topology,
     acquire_device_locks,
     acquire_diffusion_device_locks,
@@ -91,7 +88,6 @@ from vllm_omni.engine.stage_init_utils import (
     build_llm_stage_output_processor,
     build_stage0_input_processor,
     build_vllm_config,
-    capture_stage_factory_contexts,
     compute_replica_layout,
     extract_stage_metadata,
     get_stage_connector_spec,
@@ -154,7 +150,6 @@ _PARENT_ARGS_KEEP: frozenset[str] = frozenset(
 # must never leak into per-stage EngineArgs (``stage_configs_path`` would
 # trigger the ``create_model_config`` guard).
 _PARENT_ARGS_STRIP: frozenset[str] = frozenset({"stage_configs_path"})
-
 
 # Fields always populated by callers (via ``from_cli_args`` / ``asdict``) so
 # their presence as an override is never a surprise — suppress the
@@ -237,9 +232,10 @@ def _weak_shutdown_async_omni_engine(
         pass
 
     for q in (request_queue, output_queue, rpc_output_queue):
+        if q is None:
+            continue
         try:
-            if q is not None:
-                q.close()
+            q.close()
         except Exception:
             pass
 
@@ -262,6 +258,8 @@ class AsyncOmniEngine:
     def __init__(
         self,
         model: str,
+        *,
+        omni_config: VllmOmniConfig | None = None,
         engine_args: OmniEngineArgs | None = None,
         stage_init_timeout: int = 300,
         init_timeout: int = 600,
@@ -269,34 +267,37 @@ class AsyncOmniEngine:
         single_stage_mode: bool = False,
         **kwargs: Any,
     ) -> None:
-        self.model = model
+        self.omni_config = omni_config
         self.diffusion_batch_size = diffusion_batch_size
-        startup_timeout = int(init_timeout)
+        startup_timeout = int(omni_config.init_timeout) if omni_config is not None else int(init_timeout)
 
         logger.info(f"[AsyncOmniEngine] Initializing with model {model}")
 
         # Merge tracked engine_args fields into kwargs; explicit kwargs take priority.
+        # Only enforce _explicit_fields when omni_config is absent (old path).
+        # When omni_config is available, engine_args is used for tokenizer/single-stage
+        # fields only, not for kwargs merging.
         if engine_args is not None:
-            if not hasattr(engine_args, "_explicit_fields"):
+            if omni_config is None and not hasattr(engine_args, "_explicit_fields"):
                 raise TypeError(
                     "engine_args=OmniEngineArgs(...) is ambiguous under "
                     "sentinel-default precedence. Use "
                     "OmniEngineArgs.create(**explicit) or pass explicit kwargs "
                     "directly."
                 )
-            ea_dict = engine_args.explicit_kwargs()
-            # Remove model since it is passed as a positional arg already.
-            ea_dict.pop("model", None)
-            kwargs = {**ea_dict, **kwargs}
+            if hasattr(engine_args, "_explicit_fields"):
+                ea_dict = engine_args.explicit_kwargs()
+                # Remove model since it is passed as a positional arg already.
+                ea_dict.pop("model", None)
+                kwargs = {**ea_dict, **kwargs}
 
-        self.tokenizer: str | None = kwargs.get("tokenizer")
+        self.model = omni_config.model if omni_config is not None else model
+        self.tokenizer: str | None = engine_args.tokenizer if engine_args is not None else kwargs.get("tokenizer")
 
         # ------------------------------------------------------------------ #
         # Single-stage mode detection                                        #
         # ------------------------------------------------------------------ #
-        # Single-stage mode is enabled when the caller explicitly passes      #
-        # single_stage_mode=True, or when a stage_id is provided in the args. #
-        _stage_id_kwarg = kwargs.get("stage_id")
+        _stage_id_kwarg = engine_args.stage_id if engine_args is not None else kwargs.get("stage_id")
         if isinstance(_stage_id_kwarg, int) and not single_stage_mode:
             single_stage_mode = True
 
@@ -304,26 +305,13 @@ class AsyncOmniEngine:
         self._single_stage_id_filter: int | None = (
             int(_stage_id_kwarg) if single_stage_mode and isinstance(_stage_id_kwarg, int) else None
         )
-        self._omni_master_address: str | None = kwargs.get("omni_master_address")
-        self._omni_master_port: int | None = kwargs.get("omni_master_port")
+        self._omni_master_address: str | None = (
+            engine_args.omni_master_address if engine_args is not None else kwargs.get("omni_master_address")
+        )
+        self._omni_master_port: int | None = (
+            engine_args.omni_master_port if engine_args is not None else kwargs.get("omni_master_port")
+        )
         self._omni_master_server: OmniMasterServer | None = None
-
-        # New omni-coordinator flags. Consumed only in single_stage_mode.
-        # ``omni_dp_size_local`` is process-local: each invocation (head and
-        # every headless) launches that many replicas for its own stage.
-        self._omni_dp_size_local: int = int(kwargs.get("omni_dp_size_local") or 1)
-        if self._omni_dp_size_local < 1:
-            raise ValueError(f"--omni-dp-size-local must be >= 1, got {self._omni_dp_size_local}")
-        self._omni_lb_policy: str = str(kwargs.get("omni_lb_policy") or "random")
-        self._omni_heartbeat_timeout: float = float(kwargs.get("omni_heartbeat_timeout") or 30.0)
-        if self._omni_heartbeat_timeout <= 0:
-            raise ValueError(f"--omni-heartbeat-timeout must be > 0, got {self._omni_heartbeat_timeout}")
-        # Coordinator runtime (head-distributed only).
-        self._coordinator_runtime: Any | None = None
-        # Per-stage construction context, captured after _initialize_stages
-        # and used by ``_build_remote_replica`` (the RemoteReplicaFactory
-        # passed to Orchestrator) when a headless replica registers.
-        self._stage_remote_factory_contexts: dict[int, StageRemoteFactoryContext] = {}
 
         if single_stage_mode:
             logger.info(
@@ -333,26 +321,43 @@ class AsyncOmniEngine:
                 self._omni_master_port,
             )
 
-        self.config_path, self.stage_configs = self._resolve_stage_configs(model, kwargs)
-        self._validate_single_stage_mode_replica_constraints()
+        # Resolve stage configs from omni_config (new unified path)
+        if omni_config is not None:
+            self.config_path = None
+            self.stage_configs = []  # legacy compat — OmegaConf no longer needed
+            self.num_stages = omni_config.num_stages
+            self.async_chunk = omni_config.async_chunk
+        else:
+            # Legacy fallback (kept for backward compat until all callers updated).
+            # TODO(#3672): Remove legacy path once all callers pass omni_config=.
+            # Tracking: search for AsyncOmniEngine(model=..., engine_args=...)
+            # without omni_config= — should yield zero hits. Deprecation by v0.23.0.
+            import warnings
 
-        self.num_stages = len(self.stage_configs)
-        stage0_args = getattr(self.stage_configs[0], "engine_args", None) if self.num_stages > 0 else None
-        self.async_chunk = bool(getattr(stage0_args, "async_chunk", False))
+            warnings.warn(
+                "Legacy stage init path (no omni_config) is deprecated. Pass omni_config= to AsyncOmniEngine.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+            self.config_path, self.stage_configs = self._resolve_stage_configs(model, kwargs)
+            self.num_stages = len(self.stage_configs)
+            self.async_chunk = bool(
+                getattr(
+                    getattr(self.stage_configs[0], "engine_args", None) if self.num_stages > 0 else None,
+                    "async_chunk",
+                    False,
+                )
+            )
+        self._validate_single_stage_mode_replica_constraints()
         self.stage_pools: list[StagePool] = []
         self.stage_clients: list[StageClient] = []  # logical-stage view for external readers
         self.input_processor: InputProcessor | None = None
         self.supported_tasks: tuple[str, ...] = ("generate",)
         self.default_sampling_params_list: list[OmniSamplingParams] = []
         self.stage_metadata: list[StageRuntimeInfo] = []
-        # Janus queues are constructed eagerly here (not deferred to the
-        # orchestrator thread) so the master server's ROUTER thread always
-        # sees a non-None ``self.request_queue`` when on_register fires.
-        # ``async_q`` lazily binds to whatever event loop first awaits on
-        # it (the orchestrator loop), so cross-thread use stays correct.
-        self.request_queue: janus.Queue[EngineQueueMessage] = janus.Queue()
-        self.output_queue: janus.Queue[EngineQueueMessage] = janus.Queue()
-        self.rpc_output_queue: janus.Queue[EngineQueueMessage] = janus.Queue()
+        self.request_queue: janus.Queue[EngineQueueMessage] | None = None
+        self.output_queue: janus.Queue[EngineQueueMessage] | None = None
+        self.rpc_output_queue: janus.Queue[EngineQueueMessage] | None = None
         self._shutdown_called = False
         self._weak_finalizer: weakref.finalize | None = None
         self._rpc_lock = threading.Lock()
@@ -360,12 +365,13 @@ class AsyncOmniEngine:
         logger.info(f"[AsyncOmniEngine] Launching Orchestrator thread with {self.num_stages} stages")
 
         # Launch orchestrator background thread
+        stage_init_to = omni_config.stage_init_timeout if omni_config is not None else stage_init_timeout
         startup_future: concurrent.futures.Future = concurrent.futures.Future()
 
         self.orchestrator_thread = threading.Thread(
             target=self._bootstrap_orchestrator,
             args=(
-                stage_init_timeout,
+                stage_init_to,
                 startup_future,
             ),
             daemon=True,
@@ -472,37 +478,43 @@ class AsyncOmniEngine:
                 )
 
     def _validate_single_stage_mode_replica_constraints(self) -> None:
-        """Apply --omni-dp-size-local to the local stage's runtime.num_replicas.
-
-        In the previous revision this method rejected LLM stages with
-        ``num_replicas > 1``. The whole point of ``--omni-dp-size-local`` is
-        to lift that restriction for the *local* stage, so the rejection is
-        gone. We now use this hook to write ``--omni-dp-size-local`` onto
-        the self-stage's runtime config so downstream code
-        (``compute_replica_layout`` → ``_build_logical_stage_init_plans``)
-        sees a consistent view.
-        """
+        """Reject unsupported replica fan-out in single-stage mode."""
         if not self.single_stage_mode:
             return
-        target_stage_id = self._single_stage_id_filter
-        if target_stage_id is None:
-            return
 
-        for idx, stage_cfg in enumerate(self.stage_configs):
-            stage_id = int(getattr(stage_cfg, "stage_id", idx))
-            runtime_cfg = getattr(stage_cfg, "runtime", None)
-            if runtime_cfg is None:
+        # Prefer omni_config.stages when available (new unified path)
+        stages_source: list[Any] = (
+            list(self.omni_config.stages)
+            if self.omni_config is not None and self.omni_config.num_stages > 0
+            else self.stage_configs
+        )
+
+        unsupported: list[tuple[int, int]] = []
+        for idx, stage in enumerate(stages_source):
+            if hasattr(stage, "stage_type"):
+                st = stage.stage_type
+                si = stage.stage_id
+                nr = getattr(stage, "num_replicas", 1)
+            else:
+                st = getattr(stage, "stage_type", "llm")
+                si = int(getattr(stage, "stage_id", idx))
+                runtime_cfg = getattr(stage, "runtime", {})
+                nr = int(
+                    runtime_cfg.get("num_replicas", 1)
+                    if hasattr(runtime_cfg, "get")
+                    else getattr(runtime_cfg, "num_replicas", 1)
+                )
+            if nr <= 1:
                 continue
-            if stage_id == target_stage_id:
-                # Self stage: take --omni-dp-size-local from this process.
-                try:
-                    runtime_cfg.num_replicas = self._omni_dp_size_local
-                except Exception:
-                    if hasattr(runtime_cfg, "__setitem__"):
-                        runtime_cfg["num_replicas"] = self._omni_dp_size_local
-            # Other stages keep their config-declared num_replicas; in
-            # head-distributed mode they will be launched as ``launch_mode
-            # == "remote"`` with the configured count.
+            if st == "diffusion":
+                continue
+            unsupported.append((si, nr))
+
+        if unsupported:
+            raise ValueError(
+                "single_stage_mode only supports num_replicas > 1 for diffusion stages; "
+                f"found non-diffusion stages {unsupported}"
+            )
 
     def _build_logical_stage_init_plans(
         self,
@@ -510,106 +522,165 @@ class AsyncOmniEngine:
         replicas_per_stage: Sequence[int],
         replica_devices_map: Mapping[int, Sequence[str]],
     ) -> tuple[list[LogicalStageInitPlan], Any]:
-        """Build startup plans for every logical stage and replica."""
+        """Build startup plans for every logical stage and replica.
+
+        When ``self.omni_config`` is populated (new unified path), iterates
+        pre-built ``StageResolvedConfig`` objects — no more rebuilding
+        ``build_engine_args_dict``, ``build_vllm_config``, or
+        ``extract_stage_metadata``.
+        """
+        use_new_path = self.omni_config is not None and self.omni_config.num_stages > 0
 
         prompt_expand_func = None
         stage_plans: list[LogicalStageInitPlan] = []
 
-        for stage_idx, stage_cfg in enumerate(self.stage_configs):
-            base_metadata = extract_stage_metadata(stage_cfg)
-            configured_stage_id = base_metadata.stage_id
-            if base_metadata.prompt_expand_func is not None:
-                prompt_expand_func = base_metadata.prompt_expand_func
+        if use_new_path:
+            # ── New path: iterate pre-built StageResolvedConfig ─────
+            for stage_idx, src in enumerate(self.omni_config.stages):
+                configured_stage_id = src.stage_id
+                if src.metadata is not None and src.metadata.prompt_expand_func is not None:
+                    prompt_expand_func = src.metadata.prompt_expand_func
 
-            stage_connector_spec = get_stage_connector_spec(
-                omni_transfer_config=omni_transfer_config,
-                stage_id=configured_stage_id,
-                async_chunk=self.async_chunk,
-            )
-            omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, configured_stage_id)
-            num_replicas = replicas_per_stage[stage_idx]
-            launch_mode = "local"
-            if (
-                self.single_stage_mode
-                and self._single_stage_id_filter is not None
-                and configured_stage_id != self._single_stage_id_filter
-            ):
-                launch_mode = "remote"
-
-            replicas: list[ReplicaInitPlan] = []
-            stage_vllm_config = None
-            executor_class = None
-            if base_metadata.stage_type != "diffusion":
-                engine_args_dict = build_engine_args_dict(
-                    stage_cfg,
-                    self.model,
-                    stage_connector_spec=stage_connector_spec,
-                    cli_tokenizer=getattr(self, "tokenizer", None),
+                num_replicas = (
+                    replicas_per_stage[stage_idx] if stage_idx < len(replicas_per_stage) else src.num_replicas
                 )
-                omni_conn_cfg, omni_from, omni_to = omni_kv_connector
-                if omni_conn_cfg:
-                    omni_kv = engine_args_dict.get("omni_kv_config") or {}
-                    if not isinstance(omni_kv, dict):
-                        omni_kv = dict(omni_kv)
-                    omni_kv["connector_config"] = omni_conn_cfg
-                    omni_kv["omni_from_stage"] = omni_from
-                    omni_kv["omni_to_stage"] = omni_to
-                    omni_kv.setdefault("stage_id", configured_stage_id)
-                    engine_args_dict["omni_kv_config"] = omni_kv
-                if self.stage_configs:
-                    _inject_inferred_kv_tp_topology(
-                        engine_args_dict.get("omni_kv_config"),
-                        configured_stage_id,
-                        self.stage_configs,
+                launch_mode = "local"
+                if (
+                    self.single_stage_mode
+                    and self._single_stage_id_filter is not None
+                    and configured_stage_id != self._single_stage_id_filter
+                ):
+                    launch_mode = "remote"
+
+                replicas: list[ReplicaInitPlan] = []
+                for replica_id in range(num_replicas):
+                    replica_metadata = src.metadata
+                    if replica_metadata is not None:
+                        replica_metadata = copy.deepcopy(replica_metadata)
+                        replica_metadata.replica_id = replica_id
+                        if self.single_stage_mode and src.stage_type != "diffusion":
+                            replica_metadata.runtime_cfg = None
+
+                    # Build a minimal stage_cfg stub for replica launch
+                    replica_cfg = ReplicaInitCfg(
+                        stage_id=src.stage_id,
+                        stage_type=src.stage_type,
+                        runtime=ReplicaInitCfgRuntime(
+                            devices=replica_devices_map.get(stage_idx, [None])[replica_id]
+                            if stage_idx in replica_devices_map
+                            else None,
+                        ),
                     )
-                stage_vllm_config, executor_class = build_vllm_config(
-                    stage_cfg,
-                    self.model,
-                    stage_connector_spec=stage_connector_spec,
-                    engine_args_dict=engine_args_dict,
+
+                    replicas.append(
+                        ReplicaInitPlan(
+                            replica_id=replica_id,
+                            num_replicas=num_replicas,
+                            launch_mode=launch_mode,
+                            stage_cfg=replica_cfg,
+                            metadata=replica_metadata,
+                            stage_connector_spec=src.stage_connector_spec or {},
+                            omni_kv_connector=src.omni_kv_connector,
+                            stage_vllm_config=src.vllm_config,
+                            executor_class=src.executor_class,
+                            diffusion_config=src.diffusion_config,
+                        )
+                    )
+
+                stage_plans.append(
+                    LogicalStageInitPlan(
+                        stage_idx=stage_idx,
+                        configured_stage_id=configured_stage_id,
+                        replicas=replicas,
+                    )
                 )
 
-            for replica_id in range(num_replicas):
-                replica_cfg = copy.deepcopy(stage_cfg) if replica_id > 0 else stage_cfg
-                if stage_idx in replica_devices_map:
-                    replica_cfg.runtime.devices = replica_devices_map[stage_idx][replica_id]
+        else:
+            # ── Legacy path: iterate OmegaConf stage_configs ────────
+            for stage_idx, stage_cfg in enumerate(self.stage_configs):
+                base_metadata = extract_stage_metadata(stage_cfg)
+                configured_stage_id = base_metadata.stage_id
+                if base_metadata.prompt_expand_func is not None:
+                    prompt_expand_func = base_metadata.prompt_expand_func
 
-                replica_metadata = extract_stage_metadata(replica_cfg)
-                replica_metadata.replica_id = replica_id
-                # In single_stage_mode the head only owns its self stage's
-                # replicas; the remote-stage metadata exists only so the
-                # orchestrator can route requests through StagePool. Wiping
-                # ``runtime_cfg`` there makes sense (we don't manage those
-                # devices). For the *self stage* we MUST keep the
-                # per-replica runtime so ``setup_stage_devices`` can apply
-                # the device split from ``compute_replica_layout`` —
-                # otherwise every replica inherits the parent's full
-                # CUDA_VISIBLE_DEVICES and stacks on cuda:0 (OOM with any
-                # model whose footprint exceeds ~1/(2N) of the card).
-                if launch_mode == "remote" and replica_metadata.stage_type != "diffusion":
-                    replica_metadata.runtime_cfg = None
+                stage_connector_spec = get_stage_connector_spec(
+                    omni_transfer_config=omni_transfer_config,
+                    stage_id=configured_stage_id,
+                    async_chunk=self.async_chunk,
+                )
+                omni_kv_connector = resolve_omni_kv_config_for_stage(omni_transfer_config, configured_stage_id)
+                num_replicas = replicas_per_stage[stage_idx]
+                launch_mode = "local"
+                if (
+                    self.single_stage_mode
+                    and self._single_stage_id_filter is not None
+                    and configured_stage_id != self._single_stage_id_filter
+                ):
+                    launch_mode = "remote"
 
-                replicas.append(
-                    ReplicaInitPlan(
-                        replica_id=replica_id,
-                        num_replicas=num_replicas,
-                        launch_mode=launch_mode,
-                        stage_cfg=replica_cfg,
-                        metadata=replica_metadata,
+                replicas = []
+                stage_vllm_config = None
+                executor_class = None
+                if base_metadata.stage_type != "diffusion":
+                    engine_args_dict = build_engine_args_dict(
+                        stage_cfg,
+                        self.model,
                         stage_connector_spec=stage_connector_spec,
-                        omni_kv_connector=omni_kv_connector,
-                        stage_vllm_config=stage_vllm_config,
-                        executor_class=executor_class,
+                        cli_tokenizer=getattr(self, "tokenizer", None),
+                    )
+                    omni_conn_cfg, omni_from, omni_to = omni_kv_connector
+                    if omni_conn_cfg:
+                        omni_kv = engine_args_dict.get("omni_kv_config") or {}
+                        if not isinstance(omni_kv, dict):
+                            omni_kv = dict(omni_kv)
+                        omni_kv["connector_config"] = omni_conn_cfg
+                        omni_kv["omni_from_stage"] = omni_from
+                        omni_kv["omni_to_stage"] = omni_to
+                        omni_kv.setdefault("stage_id", configured_stage_id)
+                        engine_args_dict["omni_kv_config"] = omni_kv
+                    if self.stage_configs:
+                        _inject_inferred_kv_tp_topology(
+                            engine_args_dict.get("omni_kv_config"),
+                            configured_stage_id,
+                            self.stage_configs,
+                        )
+                    stage_vllm_config, executor_class = build_vllm_config(
+                        stage_cfg,
+                        self.model,
+                        stage_connector_spec=stage_connector_spec,
+                        engine_args_dict=engine_args_dict,
+                    )
+
+                for replica_id in range(num_replicas):
+                    replica_cfg = copy.deepcopy(stage_cfg) if replica_id > 0 else stage_cfg
+                    if stage_idx in replica_devices_map:
+                        replica_cfg.runtime.devices = replica_devices_map[stage_idx][replica_id]
+                    replica_metadata = extract_stage_metadata(replica_cfg)
+                    replica_metadata.replica_id = replica_id
+                    if self.single_stage_mode:
+                        if replica_metadata.stage_type != "diffusion":
+                            replica_metadata.runtime_cfg = None
+                    replicas.append(
+                        ReplicaInitPlan(
+                            replica_id=replica_id,
+                            num_replicas=num_replicas,
+                            launch_mode=launch_mode,
+                            stage_cfg=replica_cfg,
+                            metadata=replica_metadata,
+                            stage_connector_spec=stage_connector_spec,
+                            omni_kv_connector=omni_kv_connector,
+                            stage_vllm_config=stage_vllm_config,
+                            executor_class=executor_class,
+                        )
+                    )
+
+                stage_plans.append(
+                    LogicalStageInitPlan(
+                        stage_idx=stage_idx,
+                        configured_stage_id=configured_stage_id,
+                        replicas=replicas,
                     )
                 )
-
-            stage_plans.append(
-                LogicalStageInitPlan(
-                    stage_idx=stage_idx,
-                    configured_stage_id=configured_stage_id,
-                    replicas=replicas,
-                )
-            )
 
         return stage_plans, prompt_expand_func
 
@@ -623,11 +694,6 @@ class AsyncOmniEngine:
 
         all_stage_ids: list[int] = []
         stage_replica_counts: dict[int, int] = {}
-        # Slots that the head itself will register (launch_mode == "local")
-        # — auto-assign on the master must not hand these out to remote
-        # headless registrations even within the race window before the
-        # head's own register_stage_with_omni_master call completes.
-        head_local_replicas: dict[int, list[int]] = {}
         seen_stage_ids: set[int] = set()
         for plan in stage_plans:
             stage_id = plan.configured_stage_id
@@ -638,174 +704,18 @@ class AsyncOmniEngine:
             seen_stage_ids.add(stage_id)
             all_stage_ids.append(stage_id)
             stage_replica_counts[stage_id] = len(plan.replicas)
-            local_rids = [rep.replica_id for rep in plan.replicas if rep.launch_mode == "local"]
-            if local_rids:
-                head_local_replicas[stage_id] = local_rids
-
-        # Start the OmniCoordinator runtime first so its router address is
-        # available to publish in every registration reply.
-        from vllm_omni.distributed.omni_coordinator import OmniCoordinatorRuntime
-
-        self._coordinator_runtime = OmniCoordinatorRuntime(
-            host=self._omni_master_address,
-            heartbeat_timeout=self._omni_heartbeat_timeout,
-        )
 
         self._omni_master_server = OmniMasterServer(
             master_address=self._omni_master_address,
             master_port=self._omni_master_port,
             stage_ids=all_stage_ids,
             stage_replica_counts=stage_replica_counts,
-            coordinator_router_address=self._coordinator_runtime.router_address,
-            on_register=self._dispatch_master_register,
-            head_local_replicas=head_local_replicas,
         )
         self._omni_master_server.start()
         logger.info(
             "[AsyncOmniEngine] OmniMasterServer started for stages %s",
             all_stage_ids,
         )
-
-    # ------------------------------------------------------------------
-    # Remote replica factory (head-side client construction)
-    # ------------------------------------------------------------------
-
-    async def _build_remote_replica(self, stage_id: int, replica_id: int) -> Any:
-        """Construct a head-side stage client for a newly-registered remote replica.
-
-        Used by :class:`Orchestrator` as its ``remote_replica_factory``.
-        The orchestrator awaits this from its own asyncio loop, so the
-        client is created in the same loop that owns ZMQ sockets — no
-        cross-thread setup is required.
-
-        Raises if the stage is not known or if its construction context
-        was not captured (e.g. the stage was empty at bring-up time).
-        """
-        ctx = self._stage_remote_factory_contexts.get(stage_id)
-        if ctx is None:
-            raise RuntimeError(
-                f"no factory context captured for stage {stage_id}; "
-                f"known stages: {sorted(self._stage_remote_factory_contexts.keys())}"
-            )
-        if self._omni_master_server is None:
-            raise RuntimeError("OmniMasterServer is not running; cannot build remote replica")
-
-        alloc = self._omni_master_server.get_allocation(stage_id, replica_id=replica_id)
-
-        # Build a per-replica copy of the base metadata so ``replica_id``
-        # is correct (StageMetadata is a plain dataclass-like).
-        metadata = copy.copy(ctx.base_metadata)
-        try:
-            metadata.replica_id = replica_id
-        except Exception:
-            # Best-effort: if the metadata object is frozen / unusual, the
-            # downstream client will fall back to ``replica_id = 0``.
-            pass
-
-        if ctx.stage_type == "diffusion":
-            client = StageDiffusionClient.from_addresses(
-                metadata,
-                request_address=alloc.input_bind_address,
-                response_address=alloc.output_bind_address,
-                batch_size=ctx.diffusion_batch_size,
-            )
-            logger.info(
-                "[AsyncOmniEngine] Built remote diffusion client for stage=%d replica=%d (req=%s resp=%s)",
-                stage_id,
-                replica_id,
-                alloc.input_bind_address,
-                alloc.output_bind_address,
-            )
-            return client
-
-        # LLM path
-        if ctx.vllm_config is None or ctx.executor_class is None:
-            raise RuntimeError(f"stage {stage_id} factory context is missing vllm_config / executor_class")
-
-        # The headless's StageEngineCoreProc subprocess calls
-        # vllm.v1.engine.core.startup_handshake at boot and blocks until the
-        # head's handshake ROUTER answers — without this step it hits the
-        # built-in 5-minute timeout and exits. The bootstrap (pre-allocated)
-        # path runs `connect_remote_engine_cores` to perform that
-        # handshake; dynamic attach must do the same, otherwise every
-        # replica that comes in via `on_register` (auto-assigned or
-        # explicit-id-beyond-pre-alloc) deadlocks. Run the blocking
-        # handshake in a thread so the orchestrator loop stays responsive,
-        # then build the async client on this loop where `make_async_mp_client`
-        # expects to be invoked.
-        master_server = self._omni_master_server
-        ctx_vllm_config = ctx.vllm_config
-        ctx_executor_class = ctx.executor_class
-
-        def _run_handshake() -> Any:
-            with connect_remote_engine_cores(
-                vllm_config=ctx_vllm_config,
-                omni_master_server=master_server,
-                stage_id=stage_id,
-                replica_id=replica_id,
-            ) as remote_resources:
-                _engine_manager, _coordinator, addresses, _ = remote_resources
-                return _engine_manager, _coordinator, addresses
-
-        engine_manager, coordinator, addresses = await asyncio.to_thread(_run_handshake)
-
-        client_addresses: dict[str, str] = {
-            "input_address": addresses.inputs[0],
-            "output_address": addresses.outputs[0],
-        }
-        if addresses.frontend_stats_publish_address is not None:
-            client_addresses["stats_update_address"] = addresses.frontend_stats_publish_address
-
-        client = StageEngineCoreClientBase.make_async_mp_client(
-            vllm_config=ctx_vllm_config,
-            executor_class=ctx_executor_class,
-            metadata=metadata,
-            client_addresses=client_addresses,
-            proc=None,
-            engine_manager=engine_manager,
-            coordinator=coordinator,
-        )
-        logger.info(
-            "[AsyncOmniEngine] Built remote LLM client for stage=%d replica=%d (input=%s)",
-            stage_id,
-            replica_id,
-            client_addresses["input_address"],
-        )
-        return client
-
-    # ------------------------------------------------------------------
-    # OmniCoordinator on_register proxy
-    # ------------------------------------------------------------------
-
-    def _dispatch_master_register(self, stage_id: int, replica_id: int, alloc: Any) -> None:
-        """Forward a master-server registration to the orchestrator queue.
-
-        Called on :class:`OmniMasterServer`'s ROUTER thread (not the
-        orchestrator loop). Must return promptly. ``self.request_queue``
-        is initialized in :meth:`_initialize_janus_queues` (running inside
-        the orchestrator thread) before the master server starts, so it
-        is non-None here; ``janus.Queue.sync_q`` is thread-safe by
-        construction.
-        """
-        if self.request_queue is None:
-            logger.warning(
-                "[AsyncOmniEngine] request_queue not initialized; dropping register_remote_replica stage=%d replica=%d",
-                stage_id,
-                replica_id,
-            )
-            return
-        msg = RegisterRemoteReplicaMessage(
-            stage_id=int(stage_id),
-            replica_id=int(replica_id),
-        )
-        try:
-            self.request_queue.sync_q.put_nowait(msg)
-        except Exception:
-            logger.exception(
-                "[AsyncOmniEngine] Failed to enqueue register_remote_replica for stage=%d replica=%d",
-                stage_id,
-                replica_id,
-            )
 
     def _initialize_llm_replica(
         self,
@@ -880,23 +790,12 @@ class AsyncOmniEngine:
                             executor_class = plan.executor_class
                             assert vllm_config is not None
                             assert executor_class is not None
-                            engine_args_dict = build_engine_args_dict(
-                                stage_cfg,
-                                self.model,
-                                stage_connector_spec=plan.stage_connector_spec,
-                                cli_tokenizer=getattr(self, "tokenizer", None),
-                            )
                             lock_fds = acquire_device_locks(
                                 plan.metadata.stage_id,
-                                engine_args_dict,
+                                vllm_config,
                                 stage_init_timeout,
                             )
                             if self.single_stage_mode and self._omni_master_server is not None:
-                                coord_router_addr: str | None = (
-                                    self._coordinator_runtime.router_address
-                                    if self._coordinator_runtime is not None
-                                    else None
-                                )
                                 engine_manager, coordinator, addresses = launch_stack.enter_context(
                                     launch_omni_core_engines(
                                         vllm_config=vllm_config,
@@ -906,7 +805,6 @@ class AsyncOmniEngine:
                                         stage_id=plan.metadata.stage_id,
                                         stage_config=stage_cfg,
                                         replica_id=plan.replica_id,
-                                        omni_coordinator_address=coord_router_addr,
                                     )
                                 )
                             else:
@@ -1024,7 +922,9 @@ class AsyncOmniEngine:
                         inject_kv_stage_info(plan.stage_cfg, plan.metadata.stage_id, self.stage_configs)
                         if self.single_stage_mode:
                             assert self._omni_master_server is not None
-                            od_config = build_diffusion_config(self.model, plan.stage_cfg, plan.metadata)
+                            od_config = plan.diffusion_config or build_diffusion_config(
+                                self.model, plan.stage_cfg, plan.metadata
+                            )
                             lock_fds = acquire_diffusion_device_locks(
                                 plan.metadata.stage_id,
                                 od_config,
@@ -1042,20 +942,12 @@ class AsyncOmniEngine:
                                 "[AsyncOmniEngine] Stage %s diffusion registration completed",
                                 plan.metadata.stage_id,
                             )
-                            coord_router_addr: str | None = (
-                                self._coordinator_runtime.router_address
-                                if self._coordinator_runtime is not None
-                                else None
-                            )
                             proc, _, _, _ = spawn_diffusion_proc(
                                 self.model,
                                 od_config,
                                 handshake_address=handshake_address,
                                 request_address=request_address,
                                 response_address=response_address,
-                                omni_coordinator_address=coord_router_addr,
-                                omni_stage_id=plan.metadata.stage_id,
-                                omni_replica_id=plan.replica_id,
                             )
                             complete_diffusion_handshake(proc, handshake_address, stage_init_timeout)
                             logger.info(
@@ -1070,15 +962,25 @@ class AsyncOmniEngine:
                                 batch_size=self.diffusion_batch_size,
                             )
                         else:
-                            client = initialize_diffusion_stage(
-                                plan.metadata.stage_id,
-                                self.model,
-                                plan.stage_cfg,
-                                plan.metadata,
-                                stage_init_timeout=stage_init_timeout,
-                                batch_size=self.diffusion_batch_size,
-                                use_inline=self.num_stages == 1 and plan.num_replicas == 1,
-                            )
+                            if plan.diffusion_config is not None:
+                                client = create_diffusion_client(
+                                    self.model,
+                                    plan.diffusion_config,
+                                    plan.metadata,
+                                    stage_init_timeout=stage_init_timeout,
+                                    batch_size=self.diffusion_batch_size,
+                                    use_inline=self.num_stages == 1 and plan.num_replicas == 1,
+                                )
+                            else:
+                                client = initialize_diffusion_stage(
+                                    plan.metadata.stage_id,
+                                    self.model,
+                                    plan.stage_cfg,
+                                    plan.metadata,
+                                    stage_init_timeout=stage_init_timeout,
+                                    batch_size=self.diffusion_batch_size,
+                                    use_inline=self.num_stages == 1 and plan.num_replicas == 1,
+                                )
                     finally:
                         if previous_visible_devices is None:
                             current_omni_platform.unset_device_control_env_var()
@@ -1251,31 +1153,42 @@ class AsyncOmniEngine:
           2. Build per-stage/per-replica startup plans.
           3. Initialize all replicas in parallel via backend-specific launchers.
           4. Build logical StagePools and finalize runtime metadata.
-
-        TODO(stage-pool): move per-stage launch + attach logic into a
-        StagePool.build_from_config() classmethod so this method only
-        iterates stage_configs, collects pools, and finalizes metadata.
         """
-        num_stages = len(self.stage_configs)
-        self.num_stages = num_stages
+        # Prefer omni_config.stages when available (new unified path)
+        use_new_path = self.omni_config is not None and self.omni_config.num_stages > 0
+        if use_new_path:
+            self.num_stages = self.omni_config.num_stages
+            # Build replica layout from StageResolvedConfig objects.
+            # Include engine_args so get_stage_devices_per_replica() can
+            # read parallel_config.world_size for diffusion stages.
+            stage_configs_for_layout = []
+            for s in self.omni_config.stages:
+                stub_attrs: dict[str, Any] = {
+                    "runtime": s.runtime or {},
+                    "stage_type": s.stage_type,
+                }
+                if s.stage_type == "diffusion" and s.diffusion_config is not None:
+                    stub_attrs["engine_args"] = {"parallel_config": s.diffusion_config.parallel_config}
+                elif s.vllm_config is not None:
+                    stub_attrs["engine_args"] = {"parallel_config": s.vllm_config.parallel_config}
+                stage_configs_for_layout.append(type("_LayoutStub", (), stub_attrs)())
+            replicas_per_stage, replica_devices_map = compute_replica_layout(stage_configs_for_layout)
+        else:
+            self.num_stages = len(self.stage_configs)
+            replicas_per_stage, replica_devices_map = compute_replica_layout(self.stage_configs)
         self._validate_single_stage_mode_replica_constraints()
 
-        replicas_per_stage, replica_devices_map = compute_replica_layout(self.stage_configs)
-
         prepare_engine_environment()
-        omni_transfer_config = load_omni_transfer_config_for_model(self.model, self.config_path)
+        if use_new_path:
+            omni_transfer_config = self.omni_config.omni_transfer_config
+        else:
+            omni_transfer_config = load_omni_transfer_config_for_model(self.model, self.config_path)
         stage_plans, prompt_expand_func = self._build_logical_stage_init_plans(
             omni_transfer_config,
             replicas_per_stage,
             replica_devices_map,
         )
-        # Capture per-stage context now (before _start_omni_master_server)
-        # so the on_register proxy can build head-side clients for
-        # registrations that arrive immediately after the server starts.
         if self.single_stage_mode:
-            self._stage_remote_factory_contexts = capture_stage_factory_contexts(
-                stage_plans, diffusion_batch_size=self.diffusion_batch_size
-            )
             self._start_omni_master_server(stage_plans)
 
         stage_pools: list[StagePool] = []
@@ -1311,14 +1224,6 @@ class AsyncOmniEngine:
                     self._omni_master_server.stop()
                 except Exception:
                     logger.exception("[AsyncOmniEngine] Failed to stop OmniMasterServer during stage-init cleanup")
-            if self._coordinator_runtime is not None:
-                try:
-                    self._coordinator_runtime.close()
-                except Exception:
-                    logger.exception(
-                        "[AsyncOmniEngine] Failed to close OmniCoordinatorRuntime during stage-init cleanup"
-                    )
-                self._coordinator_runtime = None
             raise
 
         self.stage_pools = stage_pools
@@ -1338,6 +1243,13 @@ class AsyncOmniEngine:
             supported_tasks.add("speech")
         self.supported_tasks = tuple(supported_tasks) if supported_tasks else ("generate",)
 
+    def _initialize_janus_queues(self) -> None:
+        """Initialize janus queues inside orchestrator thread loop context."""
+        self.request_queue = janus.Queue()
+        self.output_queue = janus.Queue()
+        self.rpc_output_queue = janus.Queue()
+        logger.debug("[AsyncOmniEngine] janus queues initialized in orchestrator thread loop")
+
     def _bootstrap_orchestrator(
         self,
         stage_init_timeout: int,
@@ -1349,25 +1261,18 @@ class AsyncOmniEngine:
         asyncio.set_event_loop(loop)
 
         async def _run_orchestrator() -> None:
+            self._initialize_janus_queues()
+
             self._initialize_stages(stage_init_timeout)
             pd_config = self._detect_pd_config()
-            coordinator_pub_address: str | None = None
-            load_balancer_factory: Callable[[], LoadBalancer] | None = None
-            remote_replica_factory: Callable[[int, int], Awaitable[Any]] | None = None
-            if self._coordinator_runtime is not None:
-                coordinator_pub_address = self._coordinator_runtime.pub_address
-                load_balancer_factory = build_load_balancer_factory(self._omni_lb_policy)
-                remote_replica_factory = self._build_remote_replica
             orchestrator = Orchestrator(
                 request_async_queue=self.request_queue.async_q,
                 output_async_queue=self.output_queue.async_q,
                 rpc_async_queue=self.rpc_output_queue.async_q,
                 stage_pools=self.stage_pools,
+                omni_config=self.omni_config,
                 async_chunk=self.async_chunk,
-                pd_config=pd_config,
-                coordinator_pub_address=coordinator_pub_address,
-                load_balancer_factory=load_balancer_factory,
-                remote_replica_factory=remote_replica_factory,
+                legacy_pd_config=pd_config,
             )
             if not startup_future.done():
                 startup_future.set_result(asyncio.get_running_loop())
@@ -1557,30 +1462,21 @@ class AsyncOmniEngine:
         if stage0_pool.stage_type == "diffusion" or self._stage_pool_replica_count(stage0_pool) <= 1:
             return None
 
+        # This synchronous request path can safely pre-bind local in-process
+        # replicas. Distributed head mode still uses the async picker inside
+        # StagePool.submit_initial().
+        if self._stage_pool_is_distributed(stage0_pool):
+            logger.debug(
+                "[AsyncOmniEngine] Skipping stage-0 multimodal cache scoping for distributed routing req=%s",
+                request_id,
+            )
+            return None
+
         prompts = prompt if isinstance(prompt, list) else [prompt]
         if not any(isinstance(p, dict) and p.get("multi_modal_data") for p in prompts):
             return None
 
-        if self._stage_pool_is_distributed(stage0_pool):
-            preselect_replica_id = getattr(stage0_pool, "preselect_replica_id", None)
-            if not callable(preselect_replica_id):
-                logger.debug(
-                    "[AsyncOmniEngine] Skipping stage-0 multimodal cache scoping for distributed routing "
-                    "without preselect support req=%s",
-                    request_id,
-                )
-                return None
-            replica_id = preselect_replica_id(request_id)
-            if replica_id is None:
-                logger.debug(
-                    "[AsyncOmniEngine] Skipping stage-0 multimodal cache scoping for distributed routing "
-                    "because no serviceable replica is available yet req=%s",
-                    request_id,
-                )
-                return None
-        else:
-            replica_id = stage0_pool.select_replica_id(request_id)
-
+        replica_id = stage0_pool.select_replica_id(request_id)
         for p in prompts:
             self._ensure_stage_replica_mm_uuids(
                 p,
@@ -1790,9 +1686,13 @@ class AsyncOmniEngine:
         return cache_config
 
     def _detect_pd_config(self) -> dict[str, Any] | None:
-        """Detect PD (Prefill-Decode) disaggregation config from stage_configs.
-        Returns a dict with 'pd_pair' and 'bootstrap_addr', or None.
+        """Detect PD (Prefill-Decode) disaggregation config.
+
+        When ``self.omni_config`` is populated, returns the pre-detected
+        ``pd_config`` directly (no recomputation).
         """
+        if self.omni_config is not None and self.omni_config.pd_config is not None:
+            return self.omni_config.pd_config
         pd_pair = PDDisaggregationMixin.detect_pd_separation_from_stage_configs(self.stage_configs)
         if pd_pair is None:
             return None
@@ -1876,7 +1776,6 @@ class AsyncOmniEngine:
             data_parallel_size = normalized_kwargs.get("data_parallel_size") or 1
             tensor_parallel_size = normalized_kwargs.get("tensor_parallel_size") or 1
             cfg_parallel_size = normalized_kwargs.get("cfg_parallel_size") or 1
-            pipeline_parallel_size = normalized_kwargs.get("pipeline_parallel_size") or 1
             vae_patch_parallel_size = normalized_kwargs.get("vae_patch_parallel_size") or 1
             enable_expert_parallel = normalized_kwargs.get("enable_expert_parallel") or False
             use_hsdp = normalized_kwargs.get("use_hsdp", False)
@@ -2192,6 +2091,8 @@ class AsyncOmniEngine:
             reasoning_ended=reasoning_ended,
             resumable=resumable,
         )
+        if self.request_queue is None:
+            raise RuntimeError("request_queue is not initialized")
         self.request_queue.sync_q.put_nowait(msg)
 
         # CFG companion expansion: create and enqueue companion requests
@@ -2259,6 +2160,8 @@ class AsyncOmniEngine:
             resumable=resumable,
             message_type="streaming_update",
         )
+        if self.request_queue is None:
+            raise RuntimeError("request_queue is not initialized")
         self.request_queue.sync_q.put_nowait(msg)
 
     async def add_streaming_update_async(
@@ -2285,6 +2188,8 @@ class AsyncOmniEngine:
 
     def try_get_output(self, timeout: float = 0.001) -> EngineQueueMessage | None:
         """Read one output message from the Orchestrator output queue."""
+        if self.output_queue is None:
+            return None
         try:
             return self.output_queue.sync_q.get(timeout=timeout)
         except queue.Empty:
@@ -2294,6 +2199,8 @@ class AsyncOmniEngine:
 
     async def try_get_output_async(self) -> EngineQueueMessage | None:
         """Async read from the Orchestrator output queue."""
+        if self.output_queue is None:
+            return None
         try:
             return self.output_queue.sync_q.get_nowait()
         except queue.Empty:
@@ -2328,6 +2235,11 @@ class AsyncOmniEngine:
         This uses a dedicated RPC output queue so control-plane messages do not
         race with the normal request output polling loop.
         """
+        if self.request_queue is None:
+            raise RuntimeError("request_queue is not initialized")
+        if self.rpc_output_queue is None:
+            raise RuntimeError("rpc_output_queue is not initialized")
+
         rpc_id = uuid.uuid4().hex
         msg = CollectiveRPCRequestMessage(
             rpc_id=rpc_id,
@@ -2415,6 +2327,8 @@ class AsyncOmniEngine:
                 logger.warning("[AsyncOmniEngine] Orchestrator thread did not exit in time")
 
         for q in (self.request_queue, self.output_queue, self.rpc_output_queue):
+            if q is None:
+                continue
             try:
                 q.close()
             except Exception:
@@ -2426,13 +2340,6 @@ class AsyncOmniEngine:
             except Exception:
                 logger.exception("[AsyncOmniEngine] Failed to stop OmniMasterServer during shutdown")
             self._omni_master_server = None
-
-        if self._coordinator_runtime is not None:
-            try:
-                self._coordinator_runtime.close()
-            except Exception:
-                logger.exception("[AsyncOmniEngine] Failed to close OmniCoordinatorRuntime during shutdown")
-            self._coordinator_runtime = None
 
     def _try_shutdown(self, *args, **kwargs) -> None:
         try:

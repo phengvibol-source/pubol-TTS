@@ -68,6 +68,28 @@ _COVO_AUDIO_MODEL_STAGES = {"fused_thinker_talker"}
 _VOXCPM2_TTS_MODEL_STAGES = {"latent_generator"}
 _MING_TTS_MODEL_STAGES = {"ming_tts"}
 _MOSS_TTS_MODEL_STAGES = {"moss_tts_nano"}
+
+
+def _get_model_stage(stage: Any) -> str | None:
+    """Extract ``model_stage`` from an OmegaConf or StageResolvedConfig stage object."""
+    # StageResolvedConfig (new unified path)
+    if hasattr(stage, "metadata") and stage.metadata is not None:
+        return stage.metadata.model_stage
+    # OmegaConf (legacy path)
+    if hasattr(stage, "engine_args"):
+        return getattr(stage.engine_args, "model_stage", None)
+    return None
+
+
+def _get_model_arch(stage: Any) -> str | None:
+    """Extract ``model_arch`` from an OmegaConf or StageResolvedConfig stage object."""
+    if hasattr(stage, "metadata") and stage.metadata is not None:
+        return stage.metadata.model_stage  # model_arch is not in StageMetadata, use model_stage
+    if hasattr(stage, "engine_args"):
+        return getattr(stage.engine_args, "model_arch", None)
+    return None
+
+
 _TTS_MODEL_STAGES: set[str] = (
     _VOXTRAL_TTS_MODEL_STAGES
     | _QWEN3_TTS_MODEL_STAGES
@@ -467,7 +489,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
     def _find_tts_stage(self):
         """Find and return the TTS stage config, or None if not found."""
         for stage in self.engine_client.stage_configs:
-            if stage.engine_args.model_stage in _TTS_MODEL_STAGES:
+            if _get_model_stage(stage) in _TTS_MODEL_STAGES:
                 return stage
         return None
 
@@ -475,8 +497,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         """Detect TTS model type from the stage's model_stage attribute."""
         if self._tts_stage is None:
             return None
-        model_stage = getattr(self._tts_stage.engine_args, "model_stage", None)
-        model_arch = getattr(self._tts_stage.engine_args, "model_arch", None)
+        model_stage = _get_model_stage(self._tts_stage)
+        model_arch = _get_model_arch(self._tts_stage)
         if model_arch == "VoxCPM2TalkerForConditionalGeneration":
             return "voxcpm2"
         if model_stage in _QWEN3_TTS_MODEL_STAGES:
@@ -1114,7 +1136,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
 
     def _is_tts_model(self) -> bool:
         """Check if the current model is a supported TTS model."""
-        return any(stage.engine_args.model_stage in _TTS_MODEL_STAGES for stage in self.engine_client.stage_configs)
+        return any(_get_model_stage(stage) in _TTS_MODEL_STAGES for stage in self.engine_client.stage_configs)
 
     def _validate_tts_request(self, request: OpenAICreateSpeechRequest) -> str | None:
         """Validate TTS request parameters. Returns error message or None."""
