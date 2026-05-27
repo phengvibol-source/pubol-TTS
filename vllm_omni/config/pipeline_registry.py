@@ -126,3 +126,12 @@ _OMNI_PIPELINES: dict[str, tuple[str, str]] = {
         "HIGGS_AUDIO_V2_PIPELINE",
     ),
 }
+
+# --- Single-stage diffusion pipelines (populated in PR 3/N) ---
+_DIFFUSION_PIPELINES: dict[str, tuple[str, str]] = {}
+
+# Union view used by ``_LazyPipelineRegistry``; don't mutate at runtime.
+_VLLM_OMNI_PIPELINES: dict[str, tuple[str, str]] = {
+    **_OMNI_PIPELINES,
+    **_DIFFUSION_PIPELINES,
+}
