@@ -196,15 +196,28 @@ class CFMGraphExecutor:
         cfg_strength: float = 2.0,
         sigma: float = 0.25,
         temperature: float = 0.0,
+        randn_tensor: torch.Tensor | None = None,
+        sde_rnd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        bat_size, his_patch_size, z_dim = his_lat.shape
-        randn_tensor = torch.randn(
-            (bat_size, self.config.patch_size, z_dim), device=input_tensor.device, dtype=input_tensor.dtype
-        )
+        bat_size, _, z_dim = his_lat.shape
+        expected_randn_shape = (bat_size, self.config.patch_size, z_dim)
+        if randn_tensor is None:
+            randn_tensor = torch.randn(expected_randn_shape, device=input_tensor.device, dtype=input_tensor.dtype)
+        else:
+            if tuple(randn_tensor.shape) != expected_randn_shape:
+                raise ValueError(
+                    f"randn_tensor shape must be {expected_randn_shape}, got {tuple(randn_tensor.shape)}"
+                )
+            randn_tensor = randn_tensor.to(device=input_tensor.device, dtype=input_tensor.dtype)
+
         t = get_epss_timesteps(self.config.steps, device=input_tensor.device, dtype=input_tensor.dtype)
-        sde_rnd = torch.randn(
-            (self.config.steps, *randn_tensor.shape), device=input_tensor.device, dtype=input_tensor.dtype
-        )
+        expected_sde_shape = (self.config.steps, *expected_randn_shape)
+        if sde_rnd is None:
+            sde_rnd = torch.randn(expected_sde_shape, device=input_tensor.device, dtype=input_tensor.dtype)
+        else:
+            if tuple(sde_rnd.shape) != expected_sde_shape:
+                raise ValueError(f"sde_rnd shape must be {expected_sde_shape}, got {tuple(sde_rnd.shape)}")
+            sde_rnd = sde_rnd.to(device=input_tensor.device, dtype=input_tensor.dtype)
 
         if not self.initialized:
             self._initialize_graph(input_tensor, his_lat, randn_tensor, sde_rnd)
@@ -290,11 +303,19 @@ class CFMGraphExecutorPool:
         cfg_strength: float = 2.0,
         sigma: float = 0.25,
         temperature: float = 0.0,
+        randn_tensor: torch.Tensor | None = None,
+        sde_rnd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         executor = self.acquire()
         try:
             return executor.execute(
-                input_tensor, his_lat, cfg_strength=cfg_strength, sigma=sigma, temperature=temperature
+                input_tensor,
+                his_lat,
+                cfg_strength=cfg_strength,
+                sigma=sigma,
+                temperature=temperature,
+                randn_tensor=randn_tensor,
+                sde_rnd=sde_rnd,
             )
         finally:
             self.release(executor)
@@ -551,41 +572,14 @@ def build_tts_input(
         prompt_text: Reference text for zero-shot voice cloning.
         prompt_wav_emb: Reference-wav embeddings to inject.
     """
-    spk_emb_prompt: list[int] = []
-    if spk_emb is not None:
-        for i in range(len(spk_emb)):
-            spk_emb_prompt.extend(
-                tokenizer.encode(f"  speaker_{i + 1}:")
-                + tokenizer.encode("<|vision_start|>")
-                + tokenizer.encode("<|vision_pad|>")
-                + tokenizer.encode("<|vision_end|>\n")
-            )
-
-    instruction_prompt: list[int] = []
-    if instruction is not None:
-        instruction_prompt = tokenizer.encode(instruction) + tokenizer.encode("<|im_end|>")
-
-    prompt_text_token: list[int] = []
-    prompt_latent_token: list[int] = []
-    if prompt_wav_emb is not None and prompt_text is not None:
-        prompt_text_token = tokenizer.encode(prompt_text)
-        prompt_latent_token = tokenizer.encode("<audioPatch>") * prompt_wav_emb.size(1)
-
-    prompt2 = [] if _looks_like_music_prompt(text) else tokenizer.encode(" Text input:\n")
-
-    input_part = (
-        tokenizer.encode("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n")
-        + tokenizer.encode("<|im_start|>user\n")
-        + tokenizer.encode(prompt)
-        + spk_emb_prompt
-        + prompt2
-        + prompt_text_token
-        + tokenizer.encode(text)
-        + tokenizer.encode("<|im_end|>\n")
-        + tokenizer.encode("<|im_start|>assistant\n")
-        + instruction_prompt
-        + tokenizer.encode("<audio>")
-        + prompt_latent_token
+    input_part = build_tts_prompt_token_ids(
+        tokenizer=tokenizer,
+        text=text,
+        prompt=prompt,
+        spk_emb_count=(len(spk_emb) if spk_emb is not None else 0),
+        instruction=instruction,
+        prompt_text=prompt_text,
+        prompt_wav_len=(int(prompt_wav_emb.size(1)) if prompt_wav_emb is not None else 0),
     )
 
     input_ids = torch.tensor(input_part, dtype=torch.long, device=device).unsqueeze(0)
@@ -610,6 +604,60 @@ def build_tts_input(
         inputs_embeds[0, start : start + prompt_wav_emb.size(1), :] = prompt_wav_emb[0]
 
     return inputs_embeds, input_ids
+
+
+def build_tts_prompt_token_ids(
+    *,
+    tokenizer: PreTrainedTokenizerBase,
+    text: str,
+    prompt: str,
+    spk_emb_count: int = 0,
+    instruction: str | None = None,
+    prompt_text: str | None = None,
+    prompt_wav_len: int = 0,
+) -> list[int]:
+    """Build token IDs for the Ming talker prefill prompt.
+
+    This mirrors ``build_tts_input`` exactly, but does not require model
+    weights. Native vLLM scheduling needs the prompt length before model
+    ``preprocess()`` builds embeddings, so stage input processors use this
+    helper to allocate the correct number of paged-KV slots.
+    """
+    spk_emb_prompt: list[int] = []
+    for i in range(max(0, int(spk_emb_count))):
+        spk_emb_prompt.extend(
+            tokenizer.encode(f"  speaker_{i + 1}:")
+            + tokenizer.encode("<|vision_start|>")
+            + tokenizer.encode("<|vision_pad|>")
+            + tokenizer.encode("<|vision_end|>\n")
+        )
+
+    instruction_prompt: list[int] = []
+    if instruction is not None:
+        instruction_prompt = tokenizer.encode(instruction) + tokenizer.encode("<|im_end|>")
+
+    prompt_text_token: list[int] = []
+    prompt_latent_token: list[int] = []
+    if prompt_wav_len > 0 and prompt_text is not None:
+        prompt_text_token = tokenizer.encode(prompt_text)
+        prompt_latent_token = tokenizer.encode("<audioPatch>") * int(prompt_wav_len)
+
+    prompt2 = [] if _looks_like_music_prompt(text) else tokenizer.encode(" Text input:\n")
+
+    return (
+        tokenizer.encode("<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n")
+        + tokenizer.encode("<|im_start|>user\n")
+        + tokenizer.encode(prompt)
+        + spk_emb_prompt
+        + prompt2
+        + prompt_text_token
+        + tokenizer.encode(text)
+        + tokenizer.encode("<|im_end|>\n")
+        + tokenizer.encode("<|im_start|>assistant\n")
+        + instruction_prompt
+        + tokenizer.encode("<audio>")
+        + prompt_latent_token
+    )
 
 
 ########################################################################
@@ -692,6 +740,7 @@ class MingAudioGenerator:
         sigma: float = 0.25,
         temperature: float = 0.0,
         use_static_cache: bool = True,
+        generator: torch.Generator | None = None,
     ) -> list[torch.Tensor]:
         """Autoregressive LLM + CFM sampling loop"""
         if cfg is None:
@@ -711,8 +760,29 @@ class MingAudioGenerator:
                 past_key_values=past_key_values,
                 use_static_cache=use_static_cache,
             )
+            randn_tensor = None
+            sde_rnd = None
+            if generator is not None:
+                randn_tensor = torch.randn(
+                    (1, self.patch_size, self.latent_dim),
+                    device=device,
+                    dtype=dtype,
+                    generator=generator,
+                )
+                sde_rnd = torch.randn(
+                    (self._config.steps, 1, self.patch_size, self.latent_dim),
+                    device=device,
+                    dtype=dtype,
+                    generator=generator,
+                )
             gen_lat, inputs_embeds, stop_out = self.cfm_sample_step(
-                last_hs, his_lat, cfg=cfg, sigma=sigma, temperature=temperature
+                last_hs,
+                his_lat,
+                cfg=cfg,
+                sigma=sigma,
+                temperature=temperature,
+                randn_tensor=randn_tensor,
+                sde_rnd=sde_rnd,
             )
             his_lat = self._update_his_lat(his_lat, gen_lat)
             all_latents.append(gen_lat)
@@ -744,6 +814,8 @@ class MingAudioGenerator:
         cfg: float | None = None,
         sigma: float = 0.25,
         temperature: float = 0.0,
+        randn_tensor: torch.Tensor | None = None,
+        sde_rnd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Run one CFM sampling step.
 
@@ -753,20 +825,43 @@ class MingAudioGenerator:
             cfg = self.cfg_strength
 
         if self._sampler_pool is not None:
-            return self._sampler_pool.execute(last_hidden_state, his_lat, cfg, sigma, temperature)
+            return self._sampler_pool.execute(
+                last_hidden_state,
+                his_lat,
+                cfg,
+                sigma,
+                temperature,
+                randn_tensor=randn_tensor,
+                sde_rnd=sde_rnd,
+            )
 
         bat_size, _, z_dim = his_lat.shape
-        randn_tensor = torch.randn(
-            (bat_size, self.patch_size, z_dim),
-            device=last_hidden_state.device,
-            dtype=last_hidden_state.dtype,
-        )
+        expected_randn_shape = (bat_size, self.patch_size, z_dim)
+        if randn_tensor is None:
+            randn_tensor = torch.randn(
+                expected_randn_shape,
+                device=last_hidden_state.device,
+                dtype=last_hidden_state.dtype,
+            )
+        else:
+            if tuple(randn_tensor.shape) != expected_randn_shape:
+                raise ValueError(
+                    f"randn_tensor shape must be {expected_randn_shape}, got {tuple(randn_tensor.shape)}"
+                )
+            randn_tensor = randn_tensor.to(device=last_hidden_state.device, dtype=last_hidden_state.dtype)
+
         t = get_epss_timesteps(self._config.steps, device=last_hidden_state.device, dtype=last_hidden_state.dtype)
-        sde_rnd = torch.randn(
-            (self._config.steps, *randn_tensor.shape),
-            device=last_hidden_state.device,
-            dtype=last_hidden_state.dtype,
-        )
+        expected_sde_shape = (self._config.steps, *expected_randn_shape)
+        if sde_rnd is None:
+            sde_rnd = torch.randn(
+                expected_sde_shape,
+                device=last_hidden_state.device,
+                dtype=last_hidden_state.dtype,
+            )
+        else:
+            if tuple(sde_rnd.shape) != expected_sde_shape:
+                raise ValueError(f"sde_rnd shape must be {expected_sde_shape}, got {tuple(sde_rnd.shape)}")
+            sde_rnd = sde_rnd.to(device=last_hidden_state.device, dtype=last_hidden_state.dtype)
         sde_args = torch.tensor(
             [cfg, sigma, temperature],
             device=last_hidden_state.device,
@@ -801,13 +896,7 @@ class MingAudioGenerator:
         past_key_values: StaticCache | None,
         use_static_cache: bool,
     ) -> torch.Tensor:
-        if step == 0 or not use_static_cache:
-            outputs = self._model(
-                past_key_values=past_key_values,
-                inputs_embeds=inputs_embeds,
-                use_cache=True,
-            )
-        else:
+        if use_static_cache and past_key_values is not None:
             past_seen_tokens = int(past_key_values.get_seq_length())
             cache_position = torch.arange(
                 past_seen_tokens,
@@ -819,6 +908,12 @@ class MingAudioGenerator:
                 inputs_embeds=inputs_embeds,
                 use_cache=True,
                 cache_position=cache_position,
+            )
+        else:
+            outputs = self._model(
+                past_key_values=past_key_values,
+                inputs_embeds=inputs_embeds,
+                use_cache=True,
             )
         return outputs.last_hidden_state[:, -1:, :]
 
