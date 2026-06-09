@@ -166,6 +166,7 @@ class OmniEngineArgs(EngineArgs):
     omni_kv_config: dict | None = None
     quantization_config: Any | None = None
     force_cutlass_fp8: bool | None = None
+    ming_talker_native_paged: bool = False
     worker_type: str | None = None
     task_type: str | None = None
     worker_cls: str = None  # type: ignore[assignment]  # Upstream default is "auto"; omni resolves
@@ -352,6 +353,7 @@ class OmniEngineArgs(EngineArgs):
             subtalker_sampling_params=self.subtalker_sampling_params,
             omni_kv_config=self.omni_kv_config,
             task_type=self.task_type,
+            ming_talker_native_paged=self.ming_talker_native_paged,
             has_sampling_extra_args=self.has_sampling_extra_args,
         )
         return omni_config

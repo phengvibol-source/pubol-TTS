@@ -1,3 +1,4 @@
+import os
 from dataclasses import MISSING, field
 from typing import Any
 
@@ -137,6 +138,7 @@ class OmniModelConfig(ModelConfig):
     omni_kv_config: dict | None = None
     codec_frame_rate_hz: float | None = None
     task_type: str | None = None
+    ming_talker_native_paged: bool = False
     enable_sleep_mode: bool = False
     has_sampling_extra_args: bool = False
 
@@ -189,6 +191,14 @@ class OmniModelConfig(ModelConfig):
         # transformers' get_text_config method is used to get the text config from thinker_config.
         # to handle the case that each model stage has their own text config,
         # we need to draw the text config from the corresponding model stage.
+        if (
+            self.model_arch == "MingFlashOmniTalkerForConditionalGeneration"
+            and self.hf_config_name == "talker_config"
+        ):
+            ming_talker_text_config = self._draw_ming_talker_text_config()
+            if ming_talker_text_config is not None:
+                return ming_talker_text_config
+
         if self.hf_config_name is None:
             return get_hf_text_config(self.hf_config)
         try:
@@ -202,6 +212,77 @@ class OmniModelConfig(ModelConfig):
                 "falling back to default get_hf_text_config"
             )
             return get_hf_text_config(self.hf_config)
+
+    def _draw_ming_talker_text_config(self):
+        """Resolve the standalone Ming talker Qwen2 config before model load.
+
+        Ming-flash-omni checkpoints store the talker LLM config under
+        ``talker/llm/config.json`` when the root config is thinker/Bailing-only.
+        The AR runner sizes its preallocated ``inputs_embeds`` buffer from
+        ``hf_text_config`` before constructing the model, so it must see this
+        talker-specific hidden size instead of the root thinker hidden size.
+        """
+        try:
+            from transformers import Qwen2Config
+
+            from vllm_omni.transformers_utils.configs.ming_flash_omni import (
+                MingFlashOmniTalkerConfig,
+            )
+        except Exception:
+            return None
+
+        stage_config = getattr(self.hf_config, "talker_config", None)
+        if isinstance(stage_config, dict):
+            stage_config = MingFlashOmniTalkerConfig(**stage_config)
+        if isinstance(stage_config, MingFlashOmniTalkerConfig):
+            text_config = stage_config.get_text_config()
+            if text_config is not None:
+                return text_config
+
+        model_path = getattr(self, "model", None)
+        if not isinstance(model_path, str) or not model_path:
+            return None
+
+        # Local checkpoint directory: read talker/llm/config.json off disk.
+        if os.path.isdir(model_path):
+            talker_dir = os.path.join(model_path, "talker")
+            if not os.path.isdir(talker_dir):
+                talker_dir = model_path
+
+            if os.path.isdir(talker_dir):
+                try:
+                    talker_config = MingFlashOmniTalkerConfig.from_pretrained(talker_dir)
+                except Exception:
+                    talker_config = None
+                if isinstance(talker_config, MingFlashOmniTalkerConfig):
+                    text_config = talker_config.get_text_config()
+                    if text_config is not None:
+                        return text_config
+
+            llm_dir = os.path.join(talker_dir, "llm")
+            if os.path.isdir(llm_dir):
+                try:
+                    return Qwen2Config.from_pretrained(llm_dir)
+                except Exception:
+                    return None
+            return None
+
+        # HF repo id (cached or downloadable): resolve the talker LLM config via
+        # its subfolder. transformers reads it from the local HF cache first, so
+        # this works offline once the checkpoint is cached.
+        for loader, subfolder in (
+            (MingFlashOmniTalkerConfig, "talker"),
+            (Qwen2Config, "talker/llm"),
+        ):
+            try:
+                cfg = loader.from_pretrained(model_path, subfolder=subfolder)
+            except Exception:
+                continue
+            text_config = cfg.get_text_config() if isinstance(cfg, MingFlashOmniTalkerConfig) else cfg
+            if text_config is not None:
+                return text_config
+
+        return None
 
     def _patch_qwen3_tts(self):
         """Patches the value of `position_id_per_seconds` in Qwen3's
