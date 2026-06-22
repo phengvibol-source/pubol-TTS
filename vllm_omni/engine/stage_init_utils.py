@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import fcntl
 import importlib
-import multiprocessing as mp
 import os
 import time
 from collections.abc import Callable, Generator, Sequence
@@ -441,10 +440,6 @@ def prepare_engine_environment() -> None:
     if os.environ.get("VLLM_WORKER_MULTIPROC_METHOD") != "spawn":
         os.environ["VLLM_WORKER_MULTIPROC_METHOD"] = "spawn"
         logger.info("[stage_init] Set VLLM_WORKER_MULTIPROC_METHOD=spawn")
-    try:
-        mp.set_start_method("spawn", force=True)
-    except RuntimeError:
-        pass
 
 
 def _maybe_set_qwen3_omni_moe_env(engine_args_dict: dict[str, Any]) -> None:
