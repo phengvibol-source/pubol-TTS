@@ -1,10 +1,12 @@
 import asyncio
 import base64
+import json
 import mimetypes
 import os
 import time
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -30,6 +32,7 @@ class RequestFuncInput:
     image_paths: list[str] | None = None
     request_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     default_bot_task: str | None = DEFAULT_EDITS_BOT_TASK
+    perf_dump_path: str | None = None
 
 
 @dataclass
@@ -104,6 +107,8 @@ async def async_request_image_edits(
         bot_task = input.default_bot_task
     if bot_task is not None:
         form.add_field("bot_task", str(bot_task))
+    if input.perf_dump_path is not None:
+        form.add_field("perf_dump_path", input.perf_dump_path)
 
     assert input.image_paths is not None
     for img_path in input.image_paths:
@@ -136,6 +141,9 @@ async def async_request_image_edits(
         output.success = False
 
     output.latency = time.perf_counter() - output.start_time
+
+    if output.success and input.perf_dump_path is not None:
+        output.stage_durations = _stage_durations_from_sglang_dump_path(input.perf_dump_path)
 
     if output.success and input.slo_ms is not None:
         output.slo_achieved = (output.latency * 1000.0) <= float(input.slo_ms)
@@ -234,6 +242,9 @@ async def async_request_chat_completions(
         output.success = False
 
     output.latency = time.perf_counter() - output.start_time
+
+    if output.success and input.perf_dump_path is not None:
+        output.stage_durations = _stage_durations_from_sglang_dump_path(input.perf_dump_path)
 
     if output.success and input.slo_ms is not None:
         output.slo_achieved = (output.latency * 1000.0) <= float(input.slo_ms)
@@ -440,6 +451,264 @@ async def async_request_v1_videos(
     return output
 
 
+async def async_request_image_sglang(
+    input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
+) -> RequestFuncOutput:
+    output = RequestFuncOutput()
+    output.start_time = time.perf_counter()
+
+    if input.image_paths and len(input.image_paths) > 0:
+        form = aiohttp.FormData()
+        form.add_field("model", input.model)
+        form.add_field("prompt", input.prompt)
+        form.add_field("response_format", "b64_json")
+
+        if input.width and input.height:
+            form.add_field("size", f"{input.width}x{input.height}")
+
+        if input.num_inference_steps:
+            form.add_field("num_inference_steps", str(input.num_inference_steps))
+
+        for key, value in input.extra_body.items():
+            form.add_field(key, str(value))
+        if input.perf_dump_path is not None:
+            form.add_field("perf_dump_path", input.perf_dump_path)
+
+        for img_path in input.image_paths:
+            if not os.path.exists(img_path):
+                output.error = f"Image file not found: {img_path}"
+                output.success = False
+                if pbar:
+                    pbar.update(1)
+                return output
+            with open(img_path, "rb") as img_f:
+                image_bytes = img_f.read()
+            form.add_field(
+                "image",
+                image_bytes,
+                filename=os.path.basename(img_path),
+                content_type=_guess_mime_type(img_path),
+            )
+
+        try:
+            async with session.post(input.api_url, data=form) as response:
+                if response.status == 200:
+                    resp_json = await response.json()
+                    output.response_body = resp_json
+                    output.success = True
+                    if "peak_memory_mb" in resp_json:
+                        output.peak_memory_mb = resp_json["peak_memory_mb"]
+                else:
+                    output.error = f"HTTP {response.status}: {await response.text()}"
+                    output.success = False
+        except Exception as e:
+            output.error = str(e)
+            output.success = False
+    else:
+        payload: dict[str, Any] = {
+            "model": input.model,
+            "prompt": input.prompt,
+            "n": 1,
+            "response_format": "b64_json",
+        }
+
+        if input.width and input.height:
+            payload["size"] = f"{input.width}x{input.height}"
+        if input.num_inference_steps:
+            payload["num_inference_steps"] = input.num_inference_steps
+        if input.perf_dump_path is not None:
+            payload["perf_dump_path"] = input.perf_dump_path
+
+        payload.update(input.extra_body)
+
+        try:
+            async with session.post(input.api_url, json=payload) as response:
+                if response.status == 200:
+                    resp_json = await response.json()
+                    output.response_body = resp_json
+                    output.success = True
+                    if "peak_memory_mb" in resp_json:
+                        output.peak_memory_mb = resp_json["peak_memory_mb"]
+                else:
+                    output.error = f"HTTP {response.status}: {await response.text()}"
+                    output.success = False
+        except Exception as e:
+            output.error = str(e)
+            output.success = False
+
+    if output.success and input.perf_dump_path is not None:
+        output.stage_durations = _stage_durations_from_sglang_dump_path(input.perf_dump_path)
+
+    output.latency = time.perf_counter() - output.start_time
+
+    if input.slo_ms is not None and output.success:
+        output.slo_achieved = (output.latency * 1000.0) <= input.slo_ms
+
+    if pbar:
+        pbar.update(1)
+    return output
+
+
+def _stage_durations_from_sglang_dump_path(perf_dump_path: str | None) -> dict[str, float]:
+    if perf_dump_path is None:
+        return {}
+    from sglang_perf import load_sglang_perf_dump
+
+    return load_sglang_perf_dump(Path(perf_dump_path)) or {}
+
+
+async def async_request_video_sglang(
+    input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
+) -> RequestFuncOutput:
+    output = RequestFuncOutput()
+    output.start_time = time.perf_counter()
+
+    job_id = None
+    if input.image_paths and len(input.image_paths) > 0:
+        form = aiohttp.FormData()
+        form.add_field("model", input.model)
+        form.add_field("prompt", input.prompt)
+
+        if input.width and input.height:
+            form.add_field("size", f"{input.width}x{input.height}")
+
+        for key, value in input.extra_body.items():
+            if value is None:
+                continue
+            if isinstance(value, (dict, list)):
+                value = json.dumps(value, separators=(",", ":"))
+            form.add_field(key, str(value))
+        if input.num_frames:
+            form.add_field("num_frames", str(input.num_frames))
+        if input.fps:
+            form.add_field("fps", str(input.fps))
+        if input.num_inference_steps:
+            form.add_field("num_inference_steps", str(input.num_inference_steps))
+        if input.seed is not None:
+            form.add_field("seed", str(input.seed))
+        if input.perf_dump_path is not None:
+            form.add_field("perf_dump_path", input.perf_dump_path)
+
+        img_path = input.image_paths[0]
+        if not os.path.exists(img_path):
+            output.error = f"Image file not found: {img_path}"
+            output.success = False
+            if pbar:
+                pbar.update(1)
+            return output
+        with open(img_path, "rb") as img_f:
+            image_bytes = img_f.read()
+        form.add_field(
+            "input_reference",
+            image_bytes,
+            filename=os.path.basename(img_path),
+            content_type=_guess_mime_type(img_path),
+        )
+
+        try:
+            async with session.post(input.api_url, data=form) as response:
+                if response.status == 200:
+                    resp_json = await response.json()
+                    job_id = resp_json.get("id")
+                else:
+                    output.error = f"Submit failed HTTP {response.status}: {await response.text()}"
+                    output.success = False
+                    if pbar:
+                        pbar.update(1)
+                    return output
+        except Exception as e:
+            output.error = f"Submit exception: {str(e)}"
+            output.success = False
+            if pbar:
+                pbar.update(1)
+            return output
+    else:
+        payload: dict[str, Any] = {
+            "model": input.model,
+            "prompt": input.prompt,
+        }
+        if input.width and input.height:
+            payload["size"] = f"{input.width}x{input.height}"
+        if input.num_frames:
+            payload["num_frames"] = input.num_frames
+        if input.fps:
+            payload["fps"] = input.fps
+        if input.num_inference_steps:
+            payload["num_inference_steps"] = input.num_inference_steps
+        if input.seed is not None:
+            payload["seed"] = input.seed
+        if input.perf_dump_path is not None:
+            payload["perf_dump_path"] = input.perf_dump_path
+
+        payload.update(input.extra_body)
+
+        try:
+            async with session.post(input.api_url, json=payload) as response:
+                if response.status == 200:
+                    resp_json = await response.json()
+                    job_id = resp_json.get("id")
+                else:
+                    output.error = f"Submit failed HTTP {response.status}: {await response.text()}"
+                    output.success = False
+                    if pbar:
+                        pbar.update(1)
+                    return output
+        except Exception as e:
+            output.error = f"Submit exception: {str(e)}"
+            output.success = False
+            if pbar:
+                pbar.update(1)
+            return output
+
+    if not job_id:
+        output.error = "No job_id returned"
+        output.success = False
+        if pbar:
+            pbar.update(1)
+        return output
+
+    check_url = f"{input.api_url}/{job_id}"
+
+    while True:
+        try:
+            async with session.get(check_url) as response:
+                if response.status == 200:
+                    status_data = await response.json()
+                    status = status_data.get("status")
+                    if status == "completed":
+                        output.success = True
+                        output.response_body = status_data
+                        if "peak_memory_mb" in status_data:
+                            output.peak_memory_mb = status_data["peak_memory_mb"]
+                        break
+                    if status == "failed":
+                        output.success = False
+                        output.error = f"Job failed: {status_data.get('error')}"
+                        break
+                    await asyncio.sleep(1.0)
+                else:
+                    output.success = False
+                    output.error = f"Poll failed HTTP {response.status}: {await response.text()}"
+                    break
+        except Exception as e:
+            output.success = False
+            output.error = f"Poll exception: {str(e)}"
+            break
+
+    output.latency = time.perf_counter() - output.start_time
+
+    if input.slo_ms is not None and output.success:
+        output.slo_achieved = (output.latency * 1000.0) <= input.slo_ms
+
+    if pbar:
+        pbar.update(1)
+    return output
+
+
 LEGACY_BACKEND_ENDPOINT_ALIASES = {
     "vllm-omni": "/v1/chat/completions",
     "openai": "/v1/images/generations",
@@ -474,5 +743,15 @@ backends_function_mapping = {
     },
     "2v": {
         "/v1/videos": (async_request_v1_videos, "/v1/videos"),
+    },
+}
+
+backends_function_mapping_sglang = {
+    "2i": {
+        "/v1/images/generations": (async_request_image_sglang, "/v1/images/generations"),
+        "/v1/images/edits": (async_request_image_edits, "/v1/images/edits"),
+    },
+    "2v": {
+        "/v1/videos": (async_request_video_sglang, "/v1/videos"),
     },
 }

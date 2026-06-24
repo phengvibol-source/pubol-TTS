@@ -100,6 +100,7 @@ from backends import (
     RequestFuncInput,
     RequestFuncOutput,
     backends_function_mapping,
+    backends_function_mapping_sglang,
     normalize_endpoint,
 )
 from PIL import Image
@@ -904,6 +905,29 @@ async def iter_requests(
         yield req
 
 
+async def enumerate_async_requests(
+    requests_list: list[RequestFuncInput],
+    request_rate: float,
+    perf_dump_dir: str | None = None,
+) -> AsyncGenerator[RequestFuncInput, None]:
+    """Like iter_requests, but optionally attach per-request SGLang perf dump paths."""
+    if perf_dump_dir:
+        os.makedirs(perf_dump_dir, exist_ok=True)
+
+    if request_rate != float("inf"):
+        if request_rate <= 0:
+            raise ValueError(f"request_rate must be positive or inf, got {request_rate}.")
+
+    for i, req in enumerate(requests_list):
+        if request_rate != float("inf") and i > 0:
+            interval_s = random.expovariate(request_rate)
+            await asyncio.sleep(interval_s)
+        if perf_dump_dir:
+            dump_path = os.path.join(os.path.abspath(perf_dump_dir), f"req_{i:04d}.json")
+            req = replace(req, perf_dump_path=dump_path)
+        yield req
+
+
 def _make_warmup_request(
     requests_list: list[RequestFuncInput],
     index: int,
@@ -1111,13 +1135,21 @@ def wait_for_service(base_url: str, timeout: int = 120) -> None:
         time.sleep(1)
 
 
-def _default_endpoint_for_task(task: str) -> str:
-    if task in {"t2v", "i2v", "ti2v"}:
-        return "/v1/videos"
-    if task in {"i2i", "ti2i", "it2i"}:
-        return "/v1/images/edits"
-    if task == "t2i":
-        return "/v1/chat/completions"
+def _default_endpoint_for_task(task: str, request_backend: str = "vllm_omni") -> str:
+    if request_backend == "sglang":
+        if task in {"t2v", "i2v", "ti2v"}:
+            return "/v1/videos"
+        if task == "t2i":
+            return "/v1/images/generations"
+        if task in {"i2i", "ti2i", "it2i"}:
+            return "/v1/images/edits"
+    else:  # vllm-omni
+        if task in {"t2v", "i2v", "ti2v"}:
+            return "/v1/videos"
+        if task in {"i2i", "ti2i", "it2i"}:
+            return "/v1/images/edits"
+        if task == "t2i":
+            return "/v1/chat/completions"
     raise ValueError(f"Unsupported task for endpoint resolution: {task}")
 
 
@@ -1142,10 +1174,11 @@ async def benchmark(args):
 
     raw_endpoint = args.endpoint if args.endpoint is not None else args.backend
     if raw_endpoint is None:
-        raw_endpoint = _default_endpoint_for_task(args.task)
+        raw_endpoint = _default_endpoint_for_task(args.task, args.request_backend)
     args.endpoint = normalize_endpoint(raw_endpoint)
 
-    valid_endpoints = sorted(backends_function_mapping[task_type].keys())
+    mapping = backends_function_mapping_sglang if args.request_backend == "sglang" else backends_function_mapping
+    valid_endpoints = sorted(mapping[task_type].keys())
 
     if args.endpoint not in valid_endpoints:
         logger.error(
@@ -1156,7 +1189,7 @@ async def benchmark(args):
         raise ValueError("Endpoint validation failed. See log above for valid options.")
 
     # Setup API URL and request function based on endpoint.
-    request_func, api_url = backends_function_mapping[task_type][args.endpoint]
+    request_func, api_url = mapping[task_type][args.endpoint]
     api_url = f"{args.base_url}{api_url}"
 
     if args.dataset == "vbench":
@@ -1216,7 +1249,11 @@ async def benchmark(args):
 
         start_time = time.perf_counter()
         tasks = []
-        async for req in iter_requests(requests_list=requests_list, request_rate=args.request_rate):
+        async for req in enumerate_async_requests(
+            requests_list=requests_list,
+            request_rate=args.request_rate,
+            perf_dump_dir=args.perf_dump_dir,
+        ):
             task = asyncio.create_task(limited_request_func(req, session, pbar))
             tasks.append(task)
 
@@ -1230,6 +1267,7 @@ async def benchmark(args):
 
     # Add configuration info to metrics for JSON output
     metrics["endpoint"] = args.endpoint
+    metrics["request_backend"] = args.request_backend
     metrics["model"] = args.model
     metrics["dataset"] = args.dataset
     metrics["task"] = args.task
@@ -1318,6 +1356,13 @@ if __name__ == "__main__":
         help=argparse.SUPPRESS,
     )
     parser.add_argument(
+        "--request-backend",
+        type=str,
+        default="vllm_omni",
+        choices=["vllm_omni", "sglang"],
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
         "--dataset",
         type=str,
         default="vbench",
@@ -1401,6 +1446,15 @@ if __name__ == "__main__":
     )
     parser.add_argument("--fps", type=int, default=None, help="FPS (for video).")
     parser.add_argument("--output-file", type=str, default=None, help="Output JSON file for metrics.")
+    parser.add_argument(
+        "--perf-dump-dir",
+        type=str,
+        default=None,
+        help=(
+            "Directory for SGLang per-request perf_dump_path JSON files. "
+            "Each measured request writes req_XXXX.json with per-stage timings."
+        ),
+    )
     parser.add_argument(
         "--slo",
         action="store_true",

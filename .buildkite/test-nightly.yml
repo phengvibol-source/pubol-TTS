@@ -1546,3 +1546,35 @@ steps:
       - buildkite-agent artifact upload "tests/dfx/perf/results/*.html"
     agents:
       queue: "cpu_queue_premerge"
+
+
+  # Other Framework Test
+  - label: ":docker: Build image for other framework"
+    key: image-build-other-framework
+    commands:
+      - "aws ecr-public get-login-password --region us-east-1 | docker login --username AWS --password-stdin public.ecr.aws/q9t5s3a7"
+      - "docker build --progress=plain --file docker/Dockerfile.other -t vllm-omni-ci-other ."
+      - "docker tag vllm-omni-ci-other public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-other-framework"
+      - "docker push public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-other-framework"
+    agents:
+      queue: "cpu_queue_premerge"
+
+  - label: ":full_moon: Test Other Framework"
+    depends_on: image-build-other-framework
+    key: test-other-framework
+    if: build.branch != "main"
+    commands:
+      # sglang command
+      - "sglang generate --model-path=Tongyi-MAI/Z-Image-Turbo --prompt='A fantasy landscape...' --width=1024 --height=1024 --num-inference-steps=10  --seed=42 --save-output --enable-torch-compile --warmup  --num-gpus=2 --ulysses-degree=2"
+    agents:
+      queue: "gpu_4_queue"
+    plugins:
+      - docker#v5.2.0:
+          image: "public.ecr.aws/q9t5s3a7/vllm-ci-test-repo:${BUILDKITE_COMMIT}-other-framework"
+          always-pull: true
+          propagate-environment: true
+          environment:
+            - "HF_HOME=/fsx/hf_cache"
+            - "HF_TOKEN"
+          volumes:
+            - "/fsx/hf_cache:/fsx/hf_cache"
