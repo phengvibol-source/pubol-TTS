@@ -108,6 +108,17 @@ _STREAMING_OUTPUT_UNIT_TYPES = frozenset(
     }
 )
 
+_OPENAI_AUDIO_SPEECH_BACKEND = "openai-audio-speech"
+
+
+def _is_audio_speech_without_text_output(
+    backend: str | None,
+    metrics: MultiModalsBenchmarkMetrics,
+) -> bool:
+    """``openai-audio-speech`` bench with no user-facing generated text tokens."""
+    return backend == _OPENAI_AUDIO_SPEECH_BACKEND and metrics.total_output == 0
+
+
 _AGGREGATE_PERCENTILE_FIELD_NAMES = {
     defs.AUDIO_TTFP: (
         defs.MEAN_AUDIO_TTFP_MS,
@@ -188,6 +199,7 @@ def print_metrics(
     outputs: list[RequestFuncOutput] | None = None,
     selected_percentiles: list[float] | None = None,
     print_stage: bool = False,
+    backend: str | None = None,
 ):
     print("{s:{c}^{n}}".format(s=" Serving Benchmark Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Successful requests:", metrics.completed))
@@ -204,7 +216,7 @@ def print_metrics(
         print("{:<40} {:<10.2f}".format("Peak concurrent requests:", metrics.max_concurrent_requests))
     if task_type != TaskType.GENERATION or "e2el" in selected_percentile_metrics:
         process_one_metric("e2el", metrics)
-    print_text_metrics(task_type, selected_percentile_metrics, metrics)
+    print_text_metrics(task_type, selected_percentile_metrics, metrics, backend=backend)
     if task_type == TaskType.GENERATION:
         if _has_audio_output(metrics):
             print_audio_metrics(selected_percentile_metrics, metrics)
@@ -222,9 +234,18 @@ def print_metrics(
     print("=" * 50)
 
 
-def print_text_metrics(task_type, selected_percentile_metrics, metrics: MultiModalsBenchmarkMetrics):
+def print_text_metrics(
+    task_type,
+    selected_percentile_metrics,
+    metrics: MultiModalsBenchmarkMetrics,
+    *,
+    backend: str | None = None,
+):
     print("{s:{c}^{n}}".format(s=" Text Result ", n=50, c="="))
     print("{:<40} {:<10}".format("Total input tokens:", metrics.total_input))
+    if _is_audio_speech_without_text_output(backend, metrics):
+        return
+
     if isinstance(metrics, MultiModalsBenchmarkMetrics):
         print("{:<40} {:<10}".format("Total generated tokens:", metrics.total_output))
         print("{:<40} {:<10.2f}".format("Output token throughput (tok/s):", metrics.output_throughput))
@@ -698,6 +719,7 @@ def calculate_metrics(
     request_rate,
     benchmark_duration,
     print_stage: bool = False,
+    backend: str | None = None,
 ) -> tuple[BenchmarkMetrics, list[int]]:
     """Calculate the metrics for the benchmark.
 
@@ -961,5 +983,6 @@ def calculate_metrics(
         outputs=outputs,
         selected_percentiles=selected_percentiles,
         print_stage=print_stage,
+        backend=backend,
     )
     return metrics, actual_output_lens
