@@ -9,6 +9,13 @@ The main entrypoint is:
 
 - `benchmarks/diffusion/diffusion_benchmark_serving.py`
 
+For HunyuanImage3 DiT-only KV reuse pressure tests, use the preset wrapper:
+
+- `benchmarks/diffusion/kv_reuse_benchmark_serving.py`
+
+It reuses the same benchmark runner, but defaults to `/v1/chat/completions`,
+`random` t2i requests, synthetic AR KV payloads, and stage metrics.
+
 ## 1. Quick Start
 
 1. Start the server:
@@ -32,6 +39,55 @@ python3 benchmarks/diffusion/diffusion_benchmark_serving.py \
 
 - By default, image tasks talk to `http://<host>:<port>/v1/chat/completions`; video tasks talk to `/v1/videos`.
 - If you run the server on another host or port, pass `--base-url` accordingly.
+
+### HunyuanImage3 DiT KV reuse pressure
+
+Start from a local copy of `vllm_omni/deploy/hunyuan_image3_dit.yaml` and add
+the receiver-side KV connector fields required by the benchmark:
+
+```yaml
+connectors:
+  shared_memory_connector:
+    name: SharedMemoryConnector
+    extra:
+      shm_threshold_bytes: 65536
+
+stages:
+  - stage_id: 0
+    omni_kv_config:
+      need_recv_cache: true
+      recv_timeout: 30.0
+      allow_request_id_suffix_fallback: true
+      rank_mapping:
+        from_tp: 4
+        to_tp: 4
+    input_connectors:
+      from_stage_0: shared_memory_connector
+```
+
+Keep `rank_mapping.from_tp` aligned with the synthetic AR/source TP and
+`rank_mapping.to_tp` aligned with the DiT/target TP size.
+
+Then run:
+
+```bash
+python3 benchmarks/diffusion/kv_reuse_benchmark_serving.py \
+	--base-url http://localhost:8099 \
+	--model HunyuanImage3-DiT \
+	--num-prompts 16 \
+	--width 512 --height 512 \
+	--num-inference-steps 1 \
+	--request-rate inf \
+	--max-concurrency 1 \
+	--synthetic-ar-kv-from-tp 4 \
+	--synthetic-ar-kv-to-tp 4
+```
+
+Override `--synthetic-ar-kv-num-heads`, `--synthetic-ar-kv-head-dim`,
+`--synthetic-ar-kv-seq-len`, and `--synthetic-ar-kv-dtype` to match the target
+AR KV layout. For TP2 experiments, update both the local DiT deploy config
+`rank_mapping` and the benchmark `--synthetic-ar-kv-from-tp/--synthetic-ar-kv-to-tp`
+arguments.
 
 ## 2. Supported Datasets
 
