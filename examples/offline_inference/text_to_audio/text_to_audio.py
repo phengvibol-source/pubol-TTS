@@ -93,6 +93,22 @@ def parse_args() -> argparse.Namespace:
         help="Sample rate for output audio (Stable Audio uses 44100 Hz).",
     )
     parser.add_argument(
+        "--tensor-parallel-size",
+        type=int,
+        default=1,
+        help="Number of GPUs used for tensor parallelism (TP).",
+    )
+    parser.add_argument(
+        "--vae-chunk-size",
+        type=int,
+        default=None,
+        help=(
+            "VAE decode chunk size. None (default) = whole-batch decode. "
+            "1 = serial decode per waveform (use on low-VRAM GPUs such as T4). "
+            "N > 1 = decode N waveforms per VAE call."
+        ),
+    )
+    parser.add_argument(
         "--cache-backend",
         type=str,
         default=None,
@@ -214,6 +230,7 @@ def main():
     print("Stable Audio Open - Text-to-Audio Generation")
     print(f"{'=' * 60}")
     print(f"  Model: {args.model}")
+    print(f"  Tensor Parallel Size: {args.tensor_parallel_size}")
     print(f"  Prompt: {args.prompt}")
     print(f"  Negative prompt: {args.negative_prompt}")
     print(f"  Audio length: {args.audio_length}s")
@@ -230,6 +247,7 @@ def main():
     print(f"{'=' * 60}\n")
 
     parallel_config = DiffusionParallelConfig(
+        tensor_parallel_size=args.tensor_parallel_size,
         use_hsdp=args.use_hsdp,
         hsdp_shard_size=args.hsdp_shard_size,
         hsdp_replicate_size=args.hsdp_replicate_size,
@@ -263,6 +281,7 @@ def main():
             guidance_scale=args.guidance_scale,
             num_inference_steps=args.num_inference_steps,
             num_outputs_per_prompt=args.num_waveforms,
+            vae_chunk_size=args.vae_chunk_size,
             extra_args={
                 "audio_start_in_s": args.audio_start,
                 "audio_end_in_s": audio_end_in_s,
