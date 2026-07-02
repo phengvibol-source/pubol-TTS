@@ -453,26 +453,47 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         hidden_states = model_output[0] if isinstance(model_output, tuple) else model_output
         try:
             self._validate_native_hidden_states(hidden_states)
-            if not self._pending_requests:
-                self._pending_state_creations.clear()
-                self._pending_prefill_done_updates.clear()
-                return hidden_states
+        except Exception:
+            self._pending_requests.clear()
+            self._pending_state_creations.clear()
+            self._pending_prefill_done_updates.clear()
+            raise
+        # Phase B (CFM audio stepping / stop detection / finalize) intentionally
+        # does NOT run here. With CUDA graphs enabled the captured forward is
+        # replayed as recorded GPU kernels only, so host-side python placed in
+        # this method would be silently skipped on every replayed step. The
+        # scheduler rows accumulated by ``preprocess`` stay in
+        # ``_pending_requests`` until ``compute_logits`` — which vLLM always
+        # executes eagerly per step — consumes them in
+        # ``_run_pending_audio_steps``.
+        return hidden_states
+
+    def _run_pending_audio_steps(self, rows: torch.Tensor) -> None:
+        """Run one CFM audio step per pending scheduler row.
+
+        ``rows`` is the logits-index-gathered hidden state handed to
+        ``compute_logits``: one row per scheduled request in batch order, each
+        already the last position of its span. Relocated from ``forward_step``
+        so it runs host-side even under CUDA graph replay; the talker stage
+        must therefore avoid FULL cudagraphs (PIECEWISE is fine) because FULL
+        capture records ``compute_logits`` GPU ops as well.
+        """
+        if not self._pending_requests:
+            return
+        try:
+            if len(self._pending_requests) > int(rows.shape[0]):
+                raise RuntimeError(
+                    "Ming native talker scheduler row mismatch: "
+                    f"pending={len(self._pending_requests)}, hidden_rows={int(rows.shape[0])}"
+                )
             self._validate_unique_pending_requests()
 
-            token_offset = 0
             groups: dict[tuple[float, float, float], list[tuple[MingTalkerRequestState, torch.Tensor]]] = {}
             result_req_ids: list[str] = []
             stop_by_req: dict[str, torch.Tensor | None] = {}
             finalized_outputs: list[tuple[str, dict[str, Any]]] = []
-            for req_id, should_audio_step, span_len in self._pending_requests:
-                if token_offset + span_len > hidden_states.shape[0]:
-                    raise RuntimeError(
-                        "Ming native talker scheduler span mismatch: "
-                        f"request_id={req_id!r}, offset={token_offset}, span_len={span_len}, "
-                        f"hidden_rows={hidden_states.shape[0]}"
-                    )
-                req_hidden = hidden_states[token_offset : token_offset + span_len]
-                token_offset += span_len
+            for row_idx, (req_id, should_audio_step, _span_len) in enumerate(self._pending_requests):
+                req_hidden = rows[row_idx : row_idx + 1]
                 result_req_ids.append(req_id)
                 if not should_audio_step:
                     stop_by_req[req_id] = None
@@ -493,11 +514,16 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
                 _gen_lat, _next_inputs, stop_out, _stop_mask = self._talker_audio_step_batch(states, last_hidden)
                 finished_mask = self._finished_mask_batch(states, stop_out)
                 finished_rows = finished_mask[: len(states)]
-                stop_token_logits = torch.full_like(stop_out[: len(states)], float("-inf"))
-                stop_token_logits[:, 1] = 0.0
-                continue_logits = torch.full_like(stop_out[: len(states)], float("-inf"))
-                continue_logits[:, 0] = 0.0
-                stop_rows = torch.where(finished_rows.reshape(-1, 1), stop_token_logits, continue_logits)
+                # Delay the stop token by one step. Within a runner step the
+                # multimodal output (``make_omni_output``) is assembled BEFORE
+                # ``compute_logits`` runs, so audio finalized here can only
+                # ship with the NEXT step's output. Emitting CONTINUE now and
+                # STOP on the following step (via the ``state.finished``
+                # branch above) guarantees the finalized audio travels with
+                # the stop-token step instead of being dropped alongside an
+                # already-finished request.
+                stop_rows = torch.full_like(stop_out[: len(states)], float("-inf"))
+                stop_rows[:, 0] = 0.0
                 finished_flags = [bool(flag) for flag in finished_rows.detach().cpu().tolist()]
 
                 for idx, state in enumerate(states):
@@ -524,7 +550,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         self._pending_state_creations.clear()
         self._pending_prefill_done_updates.clear()
         self._flush_deferred_cleanup()
-        return hidden_states
 
     def _abort_pending_preprocess_batch(self) -> None:
         """Drop scheduler rows prepared for a model step that will not run."""
@@ -690,6 +715,9 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             hidden_states = hidden_states.text_hidden_states
         if hidden_states is None:
             return None
+
+        if self._native_paged_talker:
+            self._run_pending_audio_steps(hidden_states)
 
         vocab_size = max(2, int(getattr(self.llm_config, "vocab_size", 2) or 2))
         logits = torch.full(
@@ -1047,7 +1075,21 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         already_projected = False
 
         voice_name = additional_info.get("voice_name", None)
-        if voice_name and spk_emb is None and voice_name in self.voice_presets:
+        # Native-paged scheduling reserves prompt-KV slots before preprocess
+        # runs, so the prefill embeds must not exceed them. A preset's
+        # prompt_wav length is only known after the AudioVAE runs, so the stage
+        # input processor sizes the slots from the sidecar the talker publishes
+        # at init and signals it via ``native_talker_prompt_wav_len``. Inject
+        # the preset only when that signal is present (non-native always
+        # injects); otherwise fall back to no preset so slots still match.
+        native_paged = getattr(self, "_native_paged_talker", False)
+        native_slots_reserved = additional_info.get("native_talker_prompt_wav_len") is not None
+        if (
+            voice_name
+            and spk_emb is None
+            and voice_name in self.voice_presets
+            and (not native_paged or native_slots_reserved)
+        ):
             preset = self.voice_presets.get(voice_name) or {}
             prompt_wav_lat = preset.get("prompt_wav_lat")
             prompt_wav_emb = preset.get("prompt_wav_emb")

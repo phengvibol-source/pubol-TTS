@@ -214,15 +214,61 @@ def build_ming_talker_prompt_token_ids_for_info(
         build_tts_prompt_token_ids,
     )
 
+    # Preset metadata resolved from the talker's sidecar (see
+    # _stamp_native_talker_voice_meta) overrides the request fields so the
+    # slot count includes the preset's prompt_wav frames.
+    native_prompt_text = additional_info.get("native_talker_prompt_text")
+    prompt_text = native_prompt_text if native_prompt_text is not None else additional_info.get("prompt_text", None)
+    native_spk_count = additional_info.get("native_talker_spk_emb_count")
+    if native_spk_count is not None:
+        spk_emb_count = max(0, int(native_spk_count))
+    else:
+        spk_emb_count = _infer_spk_emb_count(additional_info.get("spk_emb", None), use_zero_spk_emb=use_zero_spk_emb)
+
     return build_tts_prompt_token_ids(
         tokenizer=tokenizer,
         text=segment,
         prompt=prompt,
-        spk_emb_count=_infer_spk_emb_count(additional_info.get("spk_emb", None), use_zero_spk_emb=use_zero_spk_emb),
+        spk_emb_count=spk_emb_count,
         instruction=instruction,
-        prompt_text=additional_info.get("prompt_text", None),
+        prompt_text=prompt_text,
         prompt_wav_len=_infer_prompt_wav_len(additional_info),
     )
+
+
+def _stamp_native_talker_voice_meta(request_info: dict[str, Any], *, stage_client: Any | None) -> None:
+    """Record voice-preset prompt metadata onto the talker request.
+
+    On the native-paged path the input processor must reserve prompt-KV slots
+    that include the preset's prompt_wav frames, whose length is only known
+    after the talker's AudioVAE runs. The talker publishes those lengths in a
+    sidecar at init; here we read them and stamp ``native_talker_*`` onto the
+    request. Their presence is also the signal the talker uses to decide
+    whether to inject the preset — if the sidecar is missing nothing is
+    stamped and the talker safely falls back to no preset (matching slots).
+    """
+    if not ming_talker_native_paged_enabled(stage_client):
+        return
+    if request_info.get("native_talker_prompt_wav_len") is not None:
+        return
+    # An explicitly provided reference voice is handled directly by both sides.
+    if request_info.get("spk_emb") is not None or request_info.get("prompt_wav_emb") is not None:
+        return
+    voice_name = request_info.get("voice_name")
+    if not voice_name:
+        return
+    model_config = _resolve_model_config(stage_client)
+    model_id = getattr(model_config, "model", None) if model_config is not None else None
+
+    from vllm_omni.model_executor.models.ming_flash_omni.talker_module import load_ming_voice_meta
+
+    meta = load_ming_voice_meta(model_id).get(voice_name)
+    if not meta:
+        return
+    request_info["native_talker_prompt_wav_len"] = int(meta.get("prompt_wav_len", 0))
+    request_info["native_talker_spk_emb_count"] = int(meta.get("spk_emb_count", 0))
+    if request_info.get("prompt_text") is None and meta.get("prompt_text"):
+        request_info["native_talker_prompt_text"] = meta["prompt_text"]
 
 
 def _resolve_ming_talker_prompt_token_ids(
@@ -700,6 +746,7 @@ def _build_talker_inputs(
             "max_text_length": additional_info.get("max_text_length", 50),
         }
 
+        _stamp_native_talker_voice_meta(talker_info, stage_client=stage_client)
         prompt_token_ids = _resolve_ming_talker_prompt_token_ids(
             text=generated_text,
             additional_info={**additional_info, **talker_info},

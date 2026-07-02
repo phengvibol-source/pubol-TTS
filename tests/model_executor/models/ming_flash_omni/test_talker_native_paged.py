@@ -433,6 +433,55 @@ class TestMingTalkerPromptSlotSizing:
 
         assert input_ids[0].tolist() == expected_ids
 
+    def test_native_voice_meta_stamps_preset_prompt_wav_slots(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("VLLM_OMNI_MING_TALKER_NATIVE_PAGED", raising=False)
+        from vllm_omni.model_executor.models.ming_flash_omni.talker_module import write_ming_voice_meta
+        from vllm_omni.model_executor.stage_input_processors.ming_flash_omni import (
+            _stamp_native_talker_voice_meta,
+            build_ming_talker_prompt_token_ids_for_info,
+        )
+
+        model_id = "unit-test/ming-voice-meta"
+        write_ming_voice_meta(model_id, {"DB30": {"prompt_text": "reference", "prompt_wav_len": 4, "spk_emb_count": 1}})
+        stage_client = SimpleNamespace(
+            model_config=SimpleNamespace(ming_talker_native_paged=True, model=model_id),
+        )
+        request_info = {"ming_task": "omni", "voice_name": "DB30", "spk_emb": None, "prompt_text": None}
+        _stamp_native_talker_voice_meta(request_info, stage_client=stage_client)
+
+        # The preset's prompt_wav length (AudioVAE-derived, unknown to the input
+        # processor without the sidecar) is now recorded on the request.
+        assert request_info["native_talker_prompt_wav_len"] == 4
+        assert request_info["native_talker_spk_emb_count"] == 1
+        assert request_info["native_talker_prompt_text"] == "reference"
+
+        tokenizer = _FakeTokenizer()
+        with_preset = build_ming_talker_prompt_token_ids_for_info(
+            text="hello", additional_info=request_info, tokenizer=tokenizer
+        )
+        without_preset = build_ming_talker_prompt_token_ids_for_info(
+            text="hello",
+            additional_info={"ming_task": "omni", "voice_name": "DB30", "spk_emb": None},
+            tokenizer=tokenizer,
+        )
+        # Preset adds prompt_text tokens + one <audioPatch> per prompt_wav frame.
+        assert len(with_preset) > len(without_preset)
+
+    def test_missing_voice_meta_leaves_request_unstamped(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("VLLM_OMNI_MING_TALKER_NATIVE_PAGED", raising=False)
+        from vllm_omni.model_executor.stage_input_processors.ming_flash_omni import (
+            _stamp_native_talker_voice_meta,
+        )
+
+        stage_client = SimpleNamespace(
+            model_config=SimpleNamespace(ming_talker_native_paged=True, model="unit-test/no-such-model"),
+        )
+        request_info = {"ming_task": "omni", "voice_name": "DB30", "spk_emb": None, "prompt_text": None}
+        _stamp_native_talker_voice_meta(request_info, stage_client=stage_client)
+
+        # No sidecar -> no reservation signal -> talker safely skips the preset.
+        assert "native_talker_prompt_wav_len" not in request_info
+
     def test_token_only_native_prompt_uses_exact_slot_ids(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv("VLLM_OMNI_MING_TALKER_NATIVE_PAGED", raising=False)
         from vllm_omni.model_executor.stage_input_processors.ming_flash_omni import (
@@ -935,6 +984,29 @@ def _make_native_talker_shell(stop_rows: list[torch.Tensor] | None = None):
 
 
 class TestMingTalkerNativeARAdapter:
+    def test_resolve_voice_injects_preset_only_when_slots_reserved(self) -> None:
+        talker = _make_native_talker_shell()
+        talker._native_paged_talker = True
+        talker.voice_presets = {
+            "DB30": {
+                "prompt_text": "感谢你的认可。",
+                "prompt_wav_lat": None,
+                "prompt_wav_emb": None,
+                "spk_emb": [torch.ones(3)],
+            }
+        }
+
+        # No native_talker_prompt_wav_len signal -> input processor did not size
+        # the slots for the preset, so the talker must skip it to stay aligned.
+        skipped = talker._resolve_voice({"voice_name": "DB30"})
+        assert skipped.prompt_text is None
+        assert skipped.spk_emb is None
+
+        # Signal present -> input processor reserved matching slots -> inject.
+        injected = talker._resolve_voice({"voice_name": "DB30", "native_talker_prompt_wav_len": 4})
+        assert injected.prompt_text == "感谢你的认可。"
+        assert injected.already_projected is True
+
     def test_prefill_step_emits_stop_logits_and_final_audio(self) -> None:
         talker = _make_native_talker_shell([torch.tensor([[0.0, 1.0]])])
         input_ids = torch.tensor([4, 4])
@@ -957,7 +1029,10 @@ class TestMingTalkerNativeARAdapter:
 
         assert torch.equal(ids_out, torch.zeros_like(input_ids))
         assert torch.equal(embeds, prefill_embeds)
-        assert logits[0, 1] > logits[0, 0]
+        # Delay-stop: the detection step emits CONTINUE so the finalized audio
+        # (assembled before compute_logits within a runner step) ships with the
+        # following stop-token step instead of being dropped.
+        assert logits[0, 0] > logits[0, 1]
         assert "req-stop" in talker.state_manager
         assert talker.state_manager.get("req-stop").finished is True
         assert "audio" in output.multimodal_outputs
@@ -966,6 +1041,19 @@ class TestMingTalkerNativeARAdapter:
         assert len(output.multimodal_outputs["audio"]) == 1
         assert len(output.multimodal_outputs["model_outputs"]) == 1
         assert int(output.multimodal_outputs["sr"][0].item()) == 24000
+
+        # The stop token is emitted on the following decode step via the
+        # finished-state branch.
+        ids_decode, embeds_decode, _ = talker.preprocess(
+            torch.tensor([5]),
+            None,
+            request_id="req-stop",
+            _omni_is_prefill=False,
+        )
+        hidden_decode = talker.forward_step(ids_decode, torch.tensor([2]), inputs_embeds=embeds_decode)
+        stop_logits = talker.compute_logits(hidden_decode[-1:])
+        assert stop_logits[0, 1] > stop_logits[0, 0]
+
         talker.on_requests_finished(["req-stop"])
         assert "req-stop" not in talker.state_manager
 
@@ -1028,7 +1116,9 @@ class TestMingTalkerNativeARAdapter:
         logits = talker.compute_logits(hidden[-1:])
         output = talker.make_omni_output(hidden)
 
-        assert logits[0, 1] > logits[0, 0]
+        # Delay-stop: CONTINUE on the detection step; the stop token follows on
+        # the next step from the finished-state branch.
+        assert logits[0, 0] > logits[0, 1]
         assert "req-force-stop" in talker.state_manager
         assert talker.state_manager.get("req-force-stop").finished is True
         assert output.multimodal_outputs["meta"]["req_id"] == ["req-force-stop"]
@@ -1067,6 +1157,7 @@ class TestMingTalkerNativeARAdapter:
             _omni_is_prefill=False,
         )
         hidden_decode = talker.forward_step(ids_decode, torch.tensor([1]), inputs_embeds=embeds_decode)
+        _ = talker.compute_logits(hidden_decode[-1:])
 
         assert torch.equal(embeds_decode, feedback.reshape(1, -1))
         assert hidden_decode.shape == (1, 3)
@@ -1243,7 +1334,9 @@ class TestMingTalkerNativeARAdapter:
         output = talker.make_omni_output(hidden)
 
         assert logits[0, 0] > logits[0, 1]
-        assert logits[1, 1] > logits[1, 0]
+        # Delay-stop: the newly finished row also emits CONTINUE on the
+        # detection step; STOP follows on the next scheduled step.
+        assert logits[1, 0] > logits[1, 1]
         assert "req-a" in talker.state_manager
         assert talker.state_manager.get("req-a").step == 1
         assert "req-b" in talker.state_manager
@@ -1261,12 +1354,13 @@ class TestMingTalkerNativeARAdapter:
         state = talker.state_manager.create("req-finalize", his_lat=torch.zeros(1, 4, 3), min_steps=0, max_steps=1)
         talker._pending_requests = [("req-finalize", True, 1)]
 
+        hidden = talker.forward_step(
+            torch.tensor([4]),
+            torch.tensor([0]),
+            inputs_embeds=torch.zeros(1, 3),
+        )
         with pytest.raises(RuntimeError, match="audio decode failed"):
-            talker.forward_step(
-                torch.tensor([4]),
-                torch.tensor([0]),
-                inputs_embeds=torch.zeros(1, 3),
-            )
+            talker.compute_logits(hidden)
 
         assert "req-finalize" in talker.state_manager
         assert state.step == 1
@@ -1290,12 +1384,13 @@ class TestMingTalkerNativeARAdapter:
 
         talker._decode_to_output = _decode_to_output
 
+        hidden = talker.forward_step(
+            torch.tensor([4, 4]),
+            torch.tensor([0, 0]),
+            inputs_embeds=torch.zeros(2, 3),
+        )
         with pytest.raises(RuntimeError, match="second audio decode failed"):
-            talker.forward_step(
-                torch.tensor([4, 4]),
-                torch.tensor([0, 0]),
-                inputs_embeds=torch.zeros(2, 3),
-            )
+            talker.compute_logits(hidden)
 
         assert decode_calls == [1, 1]
         assert "req-finalize-a" in talker.state_manager
@@ -1321,24 +1416,27 @@ class TestMingTalkerNativeARAdapter:
         logits = talker.compute_logits(hidden)
 
         assert logits[0, 0] > logits[0, 1]
-        assert logits[1, 1] > logits[1, 0]
+        # Delay-stop: CONTINUE on the detection step for the finished decode
+        # row; STOP follows on the next scheduled step.
+        assert logits[1, 0] > logits[1, 1]
         assert talker.state_manager.get("req-prefill").step == 0
         assert "req-decode" in talker.state_manager
         assert talker.state_manager.get("req-decode").finished is True
         talker.on_requests_finished(["req-decode"])
         assert "req-decode" not in talker.state_manager
 
-    def test_forward_step_rejects_pending_span_hidden_state_mismatch(self) -> None:
+    def test_audio_step_rejects_pending_row_mismatch(self) -> None:
         talker = _make_native_talker_shell()
         talker.state_manager.create("req-short", his_lat=torch.zeros(1, 4, 3), min_steps=0, max_steps=4)
-        talker._pending_requests = [("req-short", True, 2)]
+        talker._pending_requests = [("req-short", True, 1), ("req-extra", True, 1)]
 
-        with pytest.raises(RuntimeError, match="request_id='req-short'.*hidden_rows=1"):
-            talker.forward_step(
-                torch.tensor([4]),
-                torch.tensor([0]),
-                inputs_embeds=torch.zeros(1, 3),
-            )
+        hidden = talker.forward_step(
+            torch.tensor([4]),
+            torch.tensor([0]),
+            inputs_embeds=torch.zeros(1, 3),
+        )
+        with pytest.raises(RuntimeError, match=r"row mismatch: pending=2, hidden_rows=1"):
+            talker.compute_logits(hidden)
 
         assert talker.state_manager.get("req-short").step == 0
         assert talker._pending_requests == []
@@ -1350,12 +1448,13 @@ class TestMingTalkerNativeARAdapter:
         talker.state_manager.create("req-dup", his_lat=torch.zeros(1, 4, 3), min_steps=0, max_steps=4)
         talker._pending_requests = [("req-dup", True, 1), ("req-dup", True, 1)]
 
+        hidden = talker.forward_step(
+            torch.tensor([4, 4]),
+            torch.tensor([0, 1]),
+            inputs_embeds=torch.zeros(2, 3),
+        )
         with pytest.raises(RuntimeError, match=r"duplicate scheduler rows: request_ids=\['req-dup'\]"):
-            talker.forward_step(
-                torch.tensor([4, 4]),
-                torch.tensor([0, 1]),
-                inputs_embeds=torch.zeros(2, 3),
-            )
+            talker.compute_logits(hidden)
 
         assert talker.state_manager.get("req-dup").step == 0
         assert talker._pending_requests == []
@@ -1437,8 +1536,12 @@ class TestMingTalkerNativeARAdapter:
 
         assert logits[0, 0] == 0
         assert torch.isneginf(logits[0, 1])
-        assert torch.isneginf(logits[1, 0])
-        assert logits[1, 1] == 0
+        # Delay-stop: the stop row also emits CONTINUE on the detection step;
+        # the stop token is re-emitted from the finished-state branch on the
+        # next step (see test_finished_request_reemits_stop_logits_until_
+        # finished_hook).
+        assert logits[1, 0] == 0
+        assert torch.isneginf(logits[1, 1])
         assert "req-continue" in talker.state_manager
         assert "req-stop" in talker.state_manager
         assert talker.state_manager.get("req-stop").finished is True
@@ -1580,7 +1683,9 @@ class TestMingTalkerNativeARAdapter:
         logits_1 = talker.compute_logits(hidden_1)
         output = talker.make_omni_output(hidden_1)
 
-        assert logits_1[0, 1] > logits_1[0, 0]
+        # Delay-stop: CONTINUE on the detection step; STOP follows on the next
+        # scheduled step from the finished-state branch.
+        assert logits_1[0, 0] > logits_1[0, 1]
         assert "req-legacy-min" in talker.state_manager
         assert talker.state_manager.get("req-legacy-min").finished is True
         assert output.multimodal_outputs["meta"]["req_id"] == ["req-legacy-min"]
@@ -1621,7 +1726,8 @@ class TestMingTalkerNativeARAdapter:
             max_steps=4,
             min_steps=0,
         )
-        _ = talker.forward_step(ids_1, torch.tensor([2, 3]), inputs_embeds=embeds_1)
+        hidden_1 = talker.forward_step(ids_1, torch.tensor([2, 3]), inputs_embeds=embeds_1)
+        _ = talker.compute_logits(hidden_1[-1:])
 
         assert torch.equal(embeds_1, full_embeds[2:])
         assert talker.state_manager.get("req-chunk").prefill_done is True

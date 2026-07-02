@@ -47,6 +47,11 @@ stages:
     max_num_batched_tokens: 8192
     devices: "3"
     ming_talker_native_paged: true
+    # The native talker steps CFM audio host-side in compute_logits; FULL
+    # cudagraphs would capture (and then skip) that logic on replay, so cap
+    # the talker at PIECEWISE. The backbone decode still gets graph speedup.
+    compilation_config:
+      cudagraph_mode: PIECEWISE
     default_sampling_params:
       temperature: 0.0
       max_tokens: 200
