@@ -158,6 +158,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             latent_dim=self.latent_dim,
             cfg_strength=self.cfg_strength,
             use_cuda_graphs=self._use_cuda_graphs,
+            max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
         )
         self.state_manager = MingTalkerStateManager()
         self.voice_presets = VoicePresetRegistry(

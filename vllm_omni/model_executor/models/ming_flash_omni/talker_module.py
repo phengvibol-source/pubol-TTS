@@ -29,7 +29,6 @@ import torch
 import torch.nn as nn
 from transformers import PreTrainedTokenizerBase, Qwen2Config, Qwen2Model, StaticCache
 from vllm.logger import init_logger
-from vllm.platforms import current_platform
 from x_transformers.x_transformers import RotaryEmbedding
 
 from vllm_omni.model_executor.layers.timestep_embedding import DiTTimestepEmbedding
@@ -168,26 +167,123 @@ class CFM(nn.Module):
         return integrate_cfm_steps(fn, y0, t, sde_args, sde_rnd, self.steps)
 
 
-class CFMGraphExecutor:
-    """CUDA graph-accelerated executor for CFM + Aggregator + StopHead pipeline."""
+def cfm_graph_capture_sizes(max_num_seqs: int) -> list[int]:
+    """Power-of-two batch buckets up to (and including) ``max_num_seqs``.
 
-    def __init__(self, config, cfm, aggregator, stop_head: nn.Linear):
+    e.g. 4 -> [1, 2, 4]; 6 -> [1, 2, 4, 6]; 16 -> [1, 2, 4, 8, 16]. The audio
+    batch (number of requests simultaneously in the CFM phase) is rounded up to
+    the nearest bucket and zero/repeat-padded so a fixed set of CUDA graphs
+    covers every concurrency level under continuous batching.
+    """
+    cap = max(1, int(max_num_seqs))
+    sizes: list[int] = []
+    s = 1
+    while s < cap:
+        sizes.append(s)
+        s *= 2
+    sizes.append(cap)
+    return sorted(set(sizes))
+
+
+def _pad_batch_(dst: torch.Tensor, src: torch.Tensor, real: int, batch_dim: int) -> None:
+    """Copy ``src`` (batch ``real``) into the first ``real`` slots of ``dst``
+    along ``batch_dim`` and fill the remaining pad slots by repeating ``src``'s
+    first row so pad rows carry valid (non-NaN) activations. In-place on ``dst``.
+    """
+    size = dst.shape[batch_dim]
+    if batch_dim == 0:
+        dst[:real].copy_(src)
+        if real < size:
+            dst[real:].copy_(src[0:1].expand(size - real, *src.shape[1:]))
+    elif batch_dim == 1:
+        dst[:, :real].copy_(src)
+        if real < size:
+            dst[:, real:].copy_(src[:, 0:1].expand(src.shape[0], size - real, *src.shape[2:]))
+    else:  # pragma: no cover - only batch_dim 0/1 are used
+        raise ValueError(f"unsupported batch_dim {batch_dim}")
+
+
+class _CFMGraphBucket:
+    """One CUDA graph captured at a fixed batch size, with its I/O placeholders."""
+
+    __slots__ = (
+        "size",
+        "last_hidden",
+        "his_lat",
+        "randn",
+        "t",
+        "sde_args",
+        "sde_rnd",
+        "gen_lat",
+        "inputs_embeds",
+        "stop_out",
+        "graph",
+    )
+
+    def __init__(self, size: int):
+        self.size = size
+
+
+class CFMGraphExecutor:
+    """CUDA graph-accelerated CFM + Aggregator + StopHead pipeline.
+
+    Continuous batching means the audio batch size varies step to step, but a
+    CUDA graph is shape-locked. We therefore capture one graph per power-of-two
+    batch bucket (``capture_sizes``) and, per call, round the real batch up to
+    the nearest bucket, pad the inputs, replay, and slice outputs back down.
+    Graphs are captured lazily on first use of each bucket (mirroring the
+    original single-shape lazy capture) so capture always happens after weights
+    are loaded and the request is on-device. Batches larger than the largest
+    bucket (should not occur: the largest equals ``max_num_seqs``) fall back to
+    an eager, shape-flexible path so the engine never crashes.
+    """
+
+    def __init__(self, config, cfm, aggregator, stop_head: nn.Linear, *, capture_sizes: list[int] | None = None):
         self.config = config
         self.cfm = cfm
         self.aggregator = aggregator
         self.stop_head = stop_head
-        self.initialized = False
+        sizes = sorted({int(s) for s in (capture_sizes or [1]) if int(s) >= 1})
+        self.capture_sizes = sizes or [1]
+        self._buckets: dict[int, _CFMGraphBucket] = {}
+        # Per-executor CUDA graph memory pool. The bucket graphs share it among
+        # themselves (they never replay concurrently — Phase B is single-threaded)
+        # but stay isolated from the backbone's global pool and from other
+        # executor instances, avoiding cross-graph memory aliasing. Mirrors
+        # OmniVoiceCUDAGraphForward's per-instance pool handle.
+        self._pool_handle = None
 
-        self.last_hidden_state_placeholder = None
-        self.his_lat_placeholder = None
-        self.randn_like_placeholder = None
-        self.t_placeholder = None
-        self.sde_args_placeholder = None
-        self.sde_rnd_placeholder = None
-        self.gen_lat_placeholder = None
-        self.inputs_embeds_placeholder = None
-        self.stop_out_placeholder = None
-        self.graph = None
+    def _bucket_for(self, batch: int) -> int | None:
+        for s in self.capture_sizes:
+            if s >= batch:
+                return s
+        return None
+
+    def _prepare_noise(
+        self,
+        input_tensor: torch.Tensor,
+        his_lat: torch.Tensor,
+        randn_tensor: torch.Tensor | None,
+        sde_rnd: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        bat_size, _, z_dim = his_lat.shape
+        expected_randn_shape = (bat_size, self.config.patch_size, z_dim)
+        if randn_tensor is None:
+            randn_tensor = torch.randn(expected_randn_shape, device=input_tensor.device, dtype=input_tensor.dtype)
+        elif tuple(randn_tensor.shape) != expected_randn_shape:
+            raise ValueError(f"randn_tensor shape must be {expected_randn_shape}, got {tuple(randn_tensor.shape)}")
+        else:
+            randn_tensor = randn_tensor.to(device=input_tensor.device, dtype=input_tensor.dtype)
+
+        t = get_epss_timesteps(self.config.steps, device=input_tensor.device, dtype=input_tensor.dtype)
+        expected_sde_shape = (self.config.steps, *expected_randn_shape)
+        if sde_rnd is None:
+            sde_rnd = torch.randn(expected_sde_shape, device=input_tensor.device, dtype=input_tensor.dtype)
+        elif tuple(sde_rnd.shape) != expected_sde_shape:
+            raise ValueError(f"sde_rnd shape must be {expected_sde_shape}, got {tuple(sde_rnd.shape)}")
+        else:
+            sde_rnd = sde_rnd.to(device=input_tensor.device, dtype=input_tensor.dtype)
+        return randn_tensor, t, sde_rnd
 
     def execute(
         self,
@@ -199,85 +295,113 @@ class CFMGraphExecutor:
         randn_tensor: torch.Tensor | None = None,
         sde_rnd: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        bat_size, _, z_dim = his_lat.shape
-        expected_randn_shape = (bat_size, self.config.patch_size, z_dim)
-        if randn_tensor is None:
-            randn_tensor = torch.randn(expected_randn_shape, device=input_tensor.device, dtype=input_tensor.dtype)
-        else:
-            if tuple(randn_tensor.shape) != expected_randn_shape:
-                raise ValueError(
-                    f"randn_tensor shape must be {expected_randn_shape}, got {tuple(randn_tensor.shape)}"
-                )
-            randn_tensor = randn_tensor.to(device=input_tensor.device, dtype=input_tensor.dtype)
+        batch = int(his_lat.shape[0])
+        randn_tensor, t, sde_rnd = self._prepare_noise(input_tensor, his_lat, randn_tensor, sde_rnd)
 
-        t = get_epss_timesteps(self.config.steps, device=input_tensor.device, dtype=input_tensor.dtype)
-        expected_sde_shape = (self.config.steps, *expected_randn_shape)
-        if sde_rnd is None:
-            sde_rnd = torch.randn(expected_sde_shape, device=input_tensor.device, dtype=input_tensor.dtype)
-        else:
-            if tuple(sde_rnd.shape) != expected_sde_shape:
-                raise ValueError(f"sde_rnd shape must be {expected_sde_shape}, got {tuple(sde_rnd.shape)}")
-            sde_rnd = sde_rnd.to(device=input_tensor.device, dtype=input_tensor.dtype)
+        bucket_size = self._bucket_for(batch)
+        if bucket_size is None:
+            # Batch exceeds the largest captured bucket (max_num_seqs); stay
+            # correct via an eager, shape-flexible pass instead of crashing.
+            return self._execute_eager(input_tensor, his_lat, randn_tensor, t, cfg_strength, sigma, temperature, sde_rnd)
 
-        if not self.initialized:
-            self._initialize_graph(input_tensor, his_lat, randn_tensor, sde_rnd)
+        bucket = self._buckets.get(bucket_size)
+        if bucket is None:
+            bucket = self._capture_bucket(bucket_size, input_tensor, his_lat, randn_tensor, t, sde_rnd)
 
-        self.last_hidden_state_placeholder.copy_(input_tensor)
-        self.his_lat_placeholder.copy_(his_lat)
-        self.randn_like_placeholder.copy_(randn_tensor)
-        self.t_placeholder.copy_(t)
-        self.sde_args_placeholder[0] = cfg_strength
-        self.sde_args_placeholder[1] = sigma
-        self.sde_args_placeholder[2] = temperature
-        self.sde_rnd_placeholder.copy_(sde_rnd)
+        _pad_batch_(bucket.last_hidden, input_tensor, batch, batch_dim=0)
+        _pad_batch_(bucket.his_lat, his_lat, batch, batch_dim=0)
+        _pad_batch_(bucket.randn, randn_tensor, batch, batch_dim=0)
+        bucket.t.copy_(t)
+        bucket.sde_args[0] = cfg_strength
+        bucket.sde_args[1] = sigma
+        bucket.sde_args[2] = temperature
+        _pad_batch_(bucket.sde_rnd, sde_rnd, batch, batch_dim=1)
 
-        self.graph.replay()
+        bucket.graph.replay()
 
-        gen_lat = torch.empty_like(self.gen_lat_placeholder)
-        gen_lat.copy_(self.gen_lat_placeholder)
-
-        inputs_embeds = torch.empty_like(self.inputs_embeds_placeholder)
-        inputs_embeds.copy_(self.inputs_embeds_placeholder)
-
-        stop_out = torch.empty_like(self.stop_out_placeholder)
-        stop_out.copy_(self.stop_out_placeholder)
-
+        # Slice the padded outputs back to the real batch and clone off the
+        # persistent placeholders (overwritten on the next replay).
+        gen_lat = bucket.gen_lat[:batch].clone()
+        inputs_embeds = bucket.inputs_embeds[:batch].clone()
+        stop_out = bucket.stop_out[:batch].clone()
         return gen_lat, inputs_embeds, stop_out
 
-    def _initialize_graph(
+    def _execute_eager(
         self,
         input_tensor: torch.Tensor,
         his_lat: torch.Tensor,
         randn_tensor: torch.Tensor,
+        t: torch.Tensor,
+        cfg_strength: float,
+        sigma: float,
+        temperature: float,
         sde_rnd: torch.Tensor,
-    ) -> None:
-        self.last_hidden_state_placeholder = torch.empty_like(input_tensor)
-        self.his_lat_placeholder = torch.empty_like(his_lat)
-        self.randn_like_placeholder = torch.empty_like(randn_tensor)
-        self.t_placeholder = get_epss_timesteps(self.config.steps, device=input_tensor.device, dtype=input_tensor.dtype)
-        self.sde_args_placeholder = torch.empty(3, device=input_tensor.device, dtype=input_tensor.dtype)
-        self.sde_rnd_placeholder = torch.empty_like(sde_rnd)
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        sde_args = torch.tensor(
+            [cfg_strength, sigma, temperature], device=input_tensor.device, dtype=input_tensor.dtype
+        )
+        gen_lat = self.cfm.sample(input_tensor, his_lat, randn_tensor, t, sde_args, sde_rnd)
+        inputs_embeds = self.aggregator(gen_lat)
+        stop_out = self.stop_head(input_tensor[:, -1, :]).softmax(dim=-1)
+        return gen_lat, inputs_embeds, stop_out
 
-        self.graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(self.graph, pool=current_platform.get_global_graph_pool()):
-            self.gen_lat_placeholder = self.cfm.sample(
-                self.last_hidden_state_placeholder,
-                self.his_lat_placeholder,
-                self.randn_like_placeholder,
-                self.t_placeholder,
-                self.sde_args_placeholder,
-                self.sde_rnd_placeholder,
+    def _capture_bucket(
+        self,
+        size: int,
+        ref_input: torch.Tensor,
+        ref_his: torch.Tensor,
+        ref_randn: torch.Tensor,
+        ref_t: torch.Tensor,
+        ref_sde: torch.Tensor,
+    ) -> _CFMGraphBucket:
+        bucket = _CFMGraphBucket(size)
+        bucket.last_hidden = torch.empty((size, *ref_input.shape[1:]), device=ref_input.device, dtype=ref_input.dtype)
+        bucket.his_lat = torch.empty((size, *ref_his.shape[1:]), device=ref_his.device, dtype=ref_his.dtype)
+        bucket.randn = torch.empty((size, *ref_randn.shape[1:]), device=ref_randn.device, dtype=ref_randn.dtype)
+        bucket.t = ref_t.clone()
+        bucket.sde_args = torch.empty(3, device=ref_input.device, dtype=ref_input.dtype)
+        bucket.sde_rnd = torch.empty(
+            (ref_sde.shape[0], size, *ref_sde.shape[2:]), device=ref_sde.device, dtype=ref_sde.dtype
+        )
+
+        real = int(ref_his.shape[0])
+        _pad_batch_(bucket.last_hidden, ref_input, real, batch_dim=0)
+        _pad_batch_(bucket.his_lat, ref_his, real, batch_dim=0)
+        _pad_batch_(bucket.randn, ref_randn, real, batch_dim=0)
+        _pad_batch_(bucket.sde_rnd, ref_sde, real, batch_dim=1)
+
+        if self._pool_handle is None:
+            self._pool_handle = torch.cuda.graph_pool_handle()
+        bucket.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(bucket.graph, pool=self._pool_handle):
+            bucket.gen_lat = self.cfm.sample(
+                bucket.last_hidden,
+                bucket.his_lat,
+                bucket.randn,
+                bucket.t,
+                bucket.sde_args,
+                bucket.sde_rnd,
             )
-            self.inputs_embeds_placeholder = self.aggregator(self.gen_lat_placeholder)
-            self.stop_out_placeholder = self.stop_head(self.last_hidden_state_placeholder[:, -1, :]).softmax(dim=-1)
+            bucket.inputs_embeds = self.aggregator(bucket.gen_lat)
+            bucket.stop_out = self.stop_head(bucket.last_hidden[:, -1, :]).softmax(dim=-1)
 
-        self.initialized = True
+        self._buckets[size] = bucket
+        return bucket
 
 
 class CFMGraphExecutorPool:
     """Thread-safe pool of CFMGraphExecutors for concurrent inference."""
 
-    def __init__(self, config, cfm, aggregator, stop_head: nn.Linear, pool_size: int = 1):
+    def __init__(
+        self,
+        config,
+        cfm,
+        aggregator,
+        stop_head: nn.Linear,
+        pool_size: int = 1,
+        *,
+        capture_sizes: list[int] | None = None,
+    ):
         self.config = config
         self.cfm = cfm
         self.aggregator = aggregator
@@ -287,7 +411,7 @@ class CFMGraphExecutorPool:
         self.lock = Lock()
 
         for _ in range(pool_size):
-            executor = CFMGraphExecutor(config, cfm, aggregator, stop_head)
+            executor = CFMGraphExecutor(config, cfm, aggregator, stop_head, capture_sizes=capture_sizes)
             self.pool.put(executor)
 
     def acquire(self) -> CFMGraphExecutor:
@@ -728,10 +852,12 @@ class MingAudioGenerator:
         latent_dim: int,
         cfg_strength: float,
         use_cuda_graphs: bool,
+        max_num_seqs: int = 1,
     ) -> None:
         self._config = config
         self._llm_config = llm_config
         self._model = model
+        self._max_num_seqs = max(1, int(max_num_seqs))
         self._cfm = cfm
         self._aggregator = aggregator
         self._stop_head = stop_head
@@ -752,7 +878,14 @@ class MingAudioGenerator:
     def _sampler_pool(self) -> CFMGraphExecutorPool | None:
         device = next(self._model.parameters()).device
         if self._use_cuda_graphs and device.type == "cuda":
-            return CFMGraphExecutorPool(self._config, self._cfm, self._aggregator, self._stop_head, pool_size=1)
+            return CFMGraphExecutorPool(
+                self._config,
+                self._cfm,
+                self._aggregator,
+                self._stop_head,
+                pool_size=1,
+                capture_sizes=cfm_graph_capture_sizes(self._max_num_seqs),
+            )
         return None
 
     def duration_capped_steps(self, text_len: int, requested_max_steps: int) -> int:

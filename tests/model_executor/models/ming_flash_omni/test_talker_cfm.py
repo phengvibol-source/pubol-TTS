@@ -12,6 +12,7 @@ from vllm_omni.model_executor.models.ming_flash_omni.talker_module import (
     CFMGraphExecutor,
     CFMGraphExecutorPool,
     DiT,
+    cfm_graph_capture_sizes,
 )
 
 torch = pytest.importorskip("torch")
@@ -83,11 +84,23 @@ def _build_pipeline():
     return config, cfm, aggregator, stop_head, device
 
 
+@pytest.fixture(scope="module")
+def pipeline():
+    """Build the CFM/Aggregator/StopHead pipeline once per module.
+
+    Module scope keeps the eager warmup RNG (``_warmup_pipeline``) from being
+    replayed after graphs are captured in earlier tests, which otherwise trips
+    ``Offset increment outside graph capture``. Each test still builds its own
+    executor (with its own dedicated graph pool) from these shared modules.
+    """
+    return _build_pipeline()
+
+
 class TestCFMGraphExecutor:
     """Capture once, replay twice: outputs must stay consistently-shaped."""
 
-    def test_execute_shapes_and_replay(self) -> None:
-        config, cfm, aggregator, stop_head, device = _build_pipeline()
+    def test_execute_shapes_and_replay(self, pipeline) -> None:
+        config, cfm, aggregator, stop_head, device = pipeline
         executor = CFMGraphExecutor(config, cfm, aggregator, stop_head)
 
         bsz = 1
@@ -113,10 +126,10 @@ class TestCFMGraphExecutor:
         assert gen_lat2.shape == gen_lat.shape
         assert inputs_embeds2.shape == inputs_embeds.shape
         assert stop_out2.shape == stop_out.shape
-        assert executor.initialized is True
+        assert 1 in executor._buckets  # bucket for batch size 1 was captured
 
-    def test_execute_is_noninplace_on_inputs(self) -> None:
-        config, cfm, aggregator, stop_head, device = _build_pipeline()
+    def test_execute_is_noninplace_on_inputs(self, pipeline) -> None:
+        config, cfm, aggregator, stop_head, device = pipeline
         executor = CFMGraphExecutor(config, cfm, aggregator, stop_head)
 
         input_tensor = torch.randn(1, 1, _LLM_HIDDEN, device=device, dtype=_DTYPE)
@@ -129,10 +142,91 @@ class TestCFMGraphExecutor:
         assert torch.equal(input_tensor, snapshot_input)
         assert torch.equal(his_lat, snapshot_his)
 
+    def _noise(self, bsz: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        randn = torch.randn(bsz, _PATCH_SIZE, _LATENT_DIM, device=device, dtype=_DTYPE)
+        sde = torch.randn(_STEPS, bsz, _PATCH_SIZE, _LATENT_DIM, device=device, dtype=_DTYPE)
+        return randn, sde
+
+    def test_growing_batch_does_not_crash(self, pipeline) -> None:
+        """The pre-fix crash: capture at batch=1, then a batch=2 step under
+        continuous batching. With bucketing each size gets its own graph."""
+        config, cfm, aggregator, stop_head, device = pipeline
+        executor = CFMGraphExecutor(config, cfm, aggregator, stop_head, capture_sizes=[1, 2, 4])
+
+        for bsz in (1, 2, 3, 4):
+            input_tensor = torch.randn(bsz, 1, _LLM_HIDDEN, device=device, dtype=_DTYPE)
+            his_lat = torch.randn(bsz, _HIS_PATCH_SIZE, _LATENT_DIM, device=device, dtype=_DTYPE)
+            gen_lat, inputs_embeds, stop_out = executor.execute(input_tensor, his_lat)
+            torch.accelerator.synchronize()
+            assert gen_lat.shape == (bsz, _PATCH_SIZE, _LATENT_DIM)
+            assert inputs_embeds.shape == (bsz, 1, _LLM_HIDDEN)
+            assert stop_out.shape == (bsz, 2)
+            assert torch.isfinite(gen_lat).all()
+
+        # batch 3 rounds up to bucket 4; buckets {1,2,4} captured, not {3}.
+        assert set(executor._buckets) == {1, 2, 4}
+
+    def test_batch_above_max_bucket_falls_back_to_eager(self, pipeline) -> None:
+        """A batch larger than the largest bucket must degrade to the eager,
+        shape-flexible path (correct output, no graph captured) rather than
+        crash. Should not happen in practice since the largest bucket equals
+        max_num_seqs, but guards against a graph shape mismatch ever recurring."""
+        config, cfm, aggregator, stop_head, device = pipeline
+        executor = CFMGraphExecutor(config, cfm, aggregator, stop_head, capture_sizes=[1, 2])
+
+        bsz = 3  # exceeds the largest bucket (2)
+        input_tensor = torch.randn(bsz, 1, _LLM_HIDDEN, device=device, dtype=_DTYPE)
+        his_lat = torch.randn(bsz, _HIS_PATCH_SIZE, _LATENT_DIM, device=device, dtype=_DTYPE)
+        gen_lat, inputs_embeds, stop_out = executor.execute(input_tensor, his_lat)
+        torch.accelerator.synchronize()
+
+        assert gen_lat.shape == (bsz, _PATCH_SIZE, _LATENT_DIM)
+        assert inputs_embeds.shape == (bsz, 1, _LLM_HIDDEN)
+        assert stop_out.shape == (bsz, 2)
+        assert torch.isfinite(gen_lat).all()
+        assert executor._buckets == {}  # eager path captures nothing
+
+    def test_padding_does_not_perturb_real_rows(self, pipeline) -> None:
+        """Row 0's output must be identical whether run alone (bucket 1) or as
+        the first row of a padded batch (bucket 2), given the same per-row
+        noise. Proves the round-up padding leaves real rows untouched."""
+        config, cfm, aggregator, stop_head, device = pipeline
+        executor = CFMGraphExecutor(config, cfm, aggregator, stop_head, capture_sizes=[1, 2, 4])
+
+        x0 = torch.randn(1, 1, _LLM_HIDDEN, device=device, dtype=_DTYPE)
+        h0 = torch.randn(1, _HIS_PATCH_SIZE, _LATENT_DIM, device=device, dtype=_DTYPE)
+        randn0, sde0 = self._noise(1, device)
+
+        alone = executor.execute(x0, h0, randn_tensor=randn0, sde_rnd=sde0)
+        torch.accelerator.synchronize()
+
+        # Same row 0 inputs/noise, plus an unrelated row 1.
+        x1 = torch.randn(1, 1, _LLM_HIDDEN, device=device, dtype=_DTYPE)
+        h1 = torch.randn(1, _HIS_PATCH_SIZE, _LATENT_DIM, device=device, dtype=_DTYPE)
+        randn1, sde1 = self._noise(1, device)
+        batched = executor.execute(
+            torch.cat([x0, x1], dim=0),
+            torch.cat([h0, h1], dim=0),
+            randn_tensor=torch.cat([randn0, randn1], dim=0),
+            sde_rnd=torch.cat([sde0, sde1], dim=1),
+        )
+        torch.accelerator.synchronize()
+
+        for alone_t, batched_t in zip(alone, batched):
+            assert torch.allclose(alone_t[0], batched_t[0], atol=1e-4, rtol=1e-4)
+
+
+class TestCFMGraphCaptureSizes:
+    def test_power_of_two_buckets(self) -> None:
+        assert cfm_graph_capture_sizes(1) == [1]
+        assert cfm_graph_capture_sizes(4) == [1, 2, 4]
+        assert cfm_graph_capture_sizes(6) == [1, 2, 4, 6]
+        assert cfm_graph_capture_sizes(16) == [1, 2, 4, 8, 16]
+
 
 class TestCFMGraphExecutorPool:
-    def test_pool_acquires_and_releases(self) -> None:
-        config, cfm, aggregator, stop_head, device = _build_pipeline()
+    def test_pool_acquires_and_releases(self, pipeline) -> None:
+        config, cfm, aggregator, stop_head, device = pipeline
         pool = CFMGraphExecutorPool(config, cfm, aggregator, stop_head, pool_size=2)
 
         input_tensor = torch.randn(1, 1, _LLM_HIDDEN, device=device, dtype=_DTYPE)
