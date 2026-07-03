@@ -461,6 +461,8 @@ class OmniGPUModelRunner(GPUModelRunner):
         if self.omni_prefix_cache is not None:
             self.omni_prefix_cache.reset_prefix_cached_new_req_ids()
 
+        self._notify_model_requests_finished(scheduler_output.finished_req_ids)
+
         # Remove finished requests from the cached states.
         # cleanup_finished_request lives on OmniConnectorModelRunnerMixin and
         # is only safe to call once init_omni_connectors() has finished
@@ -826,6 +828,13 @@ class OmniGPUModelRunner(GPUModelRunner):
             return correct_spec_decode_token_counts
         else:
             return None
+
+    def _notify_model_requests_finished(self, finished_req_ids: set[str] | list[str]) -> None:
+        if not finished_req_ids:
+            return
+        hook = getattr(getattr(self, "model", None), "on_requests_finished", None)
+        if callable(hook):
+            hook(set(finished_req_ids))
 
     @torch.inference_mode()
     def extract_multimodal_outputs(self, hidden_states: torch.Tensor | list[torch.Tensor] | OmniOutput) -> dict:
