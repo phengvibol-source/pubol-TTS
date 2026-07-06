@@ -44,8 +44,7 @@ class MingTalkerRequestState:
     temperature: float = 0.0
     stream_decode: bool = True
 
-    # Per-request seeded RNG so SDE noise is deterministic and reproducible at B>1
-    # (fixes the "wasted RNG" roadmap item; design doc section 7).
+    # Per-request seeded RNG so SDE noise is deterministic and reproducible.
     generator: torch.Generator | None = None
     seed: int | None = None
 

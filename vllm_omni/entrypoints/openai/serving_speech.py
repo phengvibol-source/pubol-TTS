@@ -70,7 +70,7 @@ from vllm_omni.model_executor.models.ming_flash_omni.prompt_utils import (
 from vllm_omni.model_executor.stage_input_processors.ming_flash_omni import (
     build_ming_talker_prompt_token_ids_for_info,
     get_ming_talker_tokenizer,
-    ming_talker_native_paged_enabled,
+    stamp_ming_talker_voice_meta,
 )
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.utils.speaker_cache import (
@@ -3448,20 +3448,17 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             additional_information["spk_emb"] = list(request.speaker_embedding)
         if request.seed is not None:
             additional_information["seed"] = int(request.seed)
+        stamp_ming_talker_voice_meta(additional_information, stage_client=self)
         prompt_token_ids = [0]
-        if ming_talker_native_paged_enabled(self):
-            native_prompt_ids = build_ming_talker_prompt_token_ids_for_info(
-                text=request.input,
-                additional_info=additional_information,
-                tokenizer=get_ming_talker_tokenizer(self),
-            )
-            if native_prompt_ids is not None:
-                prompt_token_ids = native_prompt_ids
-            else:
-                logger.warning(
-                    "Ming native-paged talker is enabled but exact prompt slots could not be built; "
-                    "using one dummy token"
-                )
+        native_prompt_ids = build_ming_talker_prompt_token_ids_for_info(
+            text=request.input,
+            additional_info=additional_information,
+            tokenizer=get_ming_talker_tokenizer(self),
+        )
+        if native_prompt_ids is not None:
+            prompt_token_ids = native_prompt_ids
+        else:
+            logger.warning("Ming talker exact prompt slots could not be built; using one dummy token")
         prompt = tokens_input(prompt_token_ids=prompt_token_ids)
         prompt["additional_information"] = additional_information
         return prompt
@@ -3720,12 +3717,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 # Ming emits TEXT_EOS after the latent decode budget is exhausted, so
                 # Stage-0 needs one extra token beyond ming_max_decode_steps.
                 sampling_params_list[0].max_tokens = int(request.max_new_tokens) + 1
-        elif (
-            self._tts_model_type == "ming_flash_omni_tts"
-            and ming_talker_native_paged_enabled(self)
-            and sampling_params_list
-        ):
-            # Native-paged Ming talker: the paged Qwen2 backbone runs one AR step
+        elif self._tts_model_type == "ming_flash_omni_tts" and sampling_params_list:
+            # Ming talker: the paged Qwen2 backbone runs one AR step
             # per audio frame, so Stage-0 max_tokens must cover the full decode
             # budget (mirrored into ``max_decode_steps`` on the prompt) and stop
             # on the talker EOS (token id 1).

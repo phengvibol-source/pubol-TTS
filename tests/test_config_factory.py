@@ -1257,7 +1257,6 @@ class TestMingFlashOmniPipeline:
         assert len(stages) == 2
         assert stages[0].yaml_engine_args["model_arch"] == "MingFlashOmniForConditionalGeneration"
         assert stages[1].yaml_engine_args["model_arch"] == "MingFlashOmniTalkerForConditionalGeneration"
-        assert stages[1].yaml_engine_args["ming_talker_native_paged"] is True
         assert stages[1].yaml_engine_args["enforce_eager"] is False
         assert stages[1].yaml_engine_args["max_num_seqs"] > 1
         assert stages[1].yaml_engine_args["max_num_batched_tokens"] == 8192
@@ -1278,7 +1277,6 @@ class TestMingFlashOmniPipeline:
         stages = merge_pipeline_deploy(pipeline, deploy)
         assert len(stages) == 1
         assert stages[0].yaml_engine_args["model_arch"] == "MingFlashOmniTalkerForConditionalGeneration"
-        assert stages[0].yaml_engine_args["ming_talker_native_paged"] is True
         assert stages[0].yaml_engine_args["enforce_eager"] is False
         assert stages[0].yaml_engine_args["max_num_seqs"] > 1
         assert stages[0].yaml_engine_args["max_num_batched_tokens"] == 8192

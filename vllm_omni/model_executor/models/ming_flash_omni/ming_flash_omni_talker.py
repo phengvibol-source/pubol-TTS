@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import copy
 import glob as glob_module
 import os
 from collections.abc import Iterable
@@ -17,13 +18,13 @@ from typing import Any
 import torch
 import torch.nn as nn
 from safetensors.torch import load_file
-from transformers import AutoTokenizer, Qwen2Config, Qwen2Model
+from transformers import AutoTokenizer, Qwen2Config
 from transformers.utils.hub import cached_file
 from vllm.config import VllmConfig
 from vllm.logger import init_logger
-from vllm.model_executor.models.utils import AutoWeightsLoader
+from vllm.model_executor.models.qwen2 import Qwen2Model
+from vllm.model_executor.models.utils import AutoWeightsLoader, maybe_prefix
 from vllm.sequence import IntermediateTensors
-from vllm.v1.outputs import SamplerOutput
 
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
@@ -33,9 +34,7 @@ from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
 from vllm_omni.transformers_utils.configs.ming_flash_omni import MingFlashOmniTalkerConfig
 
 from .prompt_utils import DEFAULT_PROMPT as MING_DEFAULT_PROMPT
-from .talker_audio_batch import batched_audio_step, stop_decision_mask
 from .talker_module import CFM, Aggregator, DiT, MingAudioGenerator, build_tts_input
-from .talker_paged_lm import MingTalkerPagedLM
 from .talker_request_state import (
     MingTalkerRequestState,
     MingTalkerStateManager,
@@ -60,7 +59,6 @@ class _GenerationParams:
     seed: int | None
     use_zero_spk_emb: bool
     max_text_length: int
-    use_static_cache: bool
     stream_decode: bool
 
 
@@ -91,10 +89,9 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
 
         self.vllm_config = vllm_config
         root_config = vllm_config.model_config.hf_config
-        self._native_paged_talker = self._native_paged_enabled(vllm_config)
-        self.has_preprocess = self._native_paged_talker
-        self.has_postprocess = self._native_paged_talker
-        self.requires_full_prefix_cached_hidden_states = not self._native_paged_talker
+        self.has_preprocess = True
+        self.has_postprocess = True
+        self.requires_full_prefix_cached_hidden_states = False
 
         model_path = vllm_config.model_config.model
         self._model_path = model_path
@@ -119,7 +116,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
 
         # LLM
         llm_config = self._resolve_llm_config(config, self.talker_dir, model_path)
-        llm_config._attn_implementation = "sdpa"
         self.llm_config = llm_config
         self.hidden_size = llm_config.hidden_size
         self.latent_dim = config.latent_dim
@@ -127,10 +123,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         self.his_patch_size = config.history_patch_size
         self.cfg_strength = config.cfg_strength
 
-        if self._native_paged_talker:
-            self.model = MingTalkerPagedLM(vllm_config=vllm_config, prefix=prefix, hf_config=self.llm_config)
-        else:
-            self.model = Qwen2Model(llm_config)
+        self.model = self._init_paged_backbone(vllm_config=vllm_config, prefix=prefix)
         self.cfm = CFM(
             DiT(llm_input_dim=self.hidden_size, **config.flowmodel),
             steps=config.steps,
@@ -142,8 +135,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
 
         # AudioVAE
         self.audio_vae, self._vae_weight_source = self._init_audio_vae(config, self.talker_dir, model_path)
-
-        self._use_cuda_graphs = not vllm_config.model_config.enforce_eager
 
         self.audio_generator = MingAudioGenerator(
             config=self.config,
@@ -157,8 +148,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             his_patch_size=self.his_patch_size,
             latent_dim=self.latent_dim,
             cfg_strength=self.cfg_strength,
-            use_cuda_graphs=self._use_cuda_graphs,
-            max_num_seqs=vllm_config.scheduler_config.max_num_seqs,
         )
         self.state_manager = MingTalkerStateManager()
         self.voice_presets = VoicePresetRegistry(
@@ -176,19 +165,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         self._results_queue: list[tuple[str, torch.Tensor | None]] = []
         self._audio_queue: list[tuple[str, dict[str, Any] | None]] = []
         self._deferred_cleanup_ids: set[str] = set()
-
-    @staticmethod
-    def _native_paged_enabled(vllm_config: VllmConfig) -> bool:
-        """Return whether the experimental native-paged talker path is enabled."""
-        env = os.environ.get("VLLM_OMNI_MING_TALKER_NATIVE_PAGED")
-        if env is not None:
-            return env.lower() in ("1", "true", "yes", "on")
-
-        model_config = getattr(vllm_config, "model_config", None)
-        raw = getattr(model_config, "ming_talker_native_paged", None)
-        if raw is None:
-            raw = getattr(getattr(model_config, "hf_config", None), "ming_talker_native_paged", False)
-        return bool(raw)
 
     @property
     def device(self) -> torch.device:
@@ -312,15 +288,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         return None, None
 
     def sample(self, logits: torch.Tensor, sampling_metadata):
-        if self._native_paged_talker or logits is None or logits.numel() == 0:
-            return None
-        stop_token_ids = torch.ones(
-            int(logits.shape[0]),
-            1,
-            device=logits.device,
-            dtype=torch.int32,
-        )
-        return SamplerOutput(sampled_token_ids=stop_token_ids, logprobs_tensors=None)
+        return None
 
     def embed_input_ids(
         self,
@@ -333,10 +301,9 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
     def make_empty_intermediate_tensors(
         self, batch_size: int, dtype: torch.dtype, device: torch.device
     ) -> IntermediateTensors | None:
-        if self._native_paged_talker:
-            make_empty = getattr(self.model, "make_empty_intermediate_tensors", None)
-            if callable(make_empty):
-                return make_empty(batch_size, dtype, device)
+        make_empty = getattr(self.model, "make_empty_intermediate_tensors", None)
+        if callable(make_empty):
+            return make_empty(batch_size, dtype, device)
         return None
 
     def get_dummy_runtime_additional_information(self, num_reqs: int) -> list[dict[str, object]]:
@@ -352,70 +319,23 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         runtime_additional_information: list[dict] | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors | OmniOutput:
-        """Run TTS generation and return audio output.
-
-        The full autoregressive generation loop is executed inside this method.
-        """
-        if self._native_paged_talker:
-            return self.forward_step(
-                input_ids=input_ids,
-                positions=positions,
-                intermediate_tensors=intermediate_tensors,
-                inputs_embeds=inputs_embeds,
-                runtime_additional_information=runtime_additional_information,
-                **kwargs,
-            )
-
-        if not runtime_additional_information:
-            hidden_rows = int(input_ids.reshape(-1).shape[0])
-            hidden_states = torch.zeros(
-                hidden_rows,
-                self.hidden_size,
-                device=input_ids.device,
-                dtype=self.dtype,
-            )
-            return OmniOutput(text_hidden_states=hidden_states, multimodal_outputs={})
-
-        additional_info = self._extract_additional_info(runtime_additional_information)
-        params = self._resolve_generation_params(additional_info)
-        voice = self._resolve_voice(additional_info)
-
-        latents = self._generate_latents(
+        """Run one scheduler-driven native AR talker step."""
+        return self.forward_step(
             input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
             inputs_embeds=inputs_embeds,
-            text=additional_info.get("text", ""),
-            params=params,
-            voice=voice,
-        )
-        hidden_rows = int(input_ids.reshape(-1).shape[0])
-        return self._decode_to_output(
-            latents,
-            stream_decode=params.stream_decode,
-            hidden_rows=hidden_rows,
+            runtime_additional_information=runtime_additional_information,
+            **kwargs,
         )
 
-    # =====================================================================
-    # Native-paged port scaffold for RFC #4129 ("Port talker to
-    # vLLM-native paged LLM").
-    #
-    # The methods below replace the in-model AR loop (above) with a
-    # scheduler-driven, one-step-per-call path: the paged Qwen2 backbone
-    # (MingTalkerPagedLM) produces hidden states (Phase A), then the audio
-    # half (CFM + Aggregator) runs per request using MingTalkerRequestState
-    # (Phase B). KV cache is paged and engine-managed.
-    #
-    # =====================================================================
+    # Scheduler-driven talker hooks: vLLM owns the Qwen2 paged KV cache, while
+    # MingTalkerRequestState carries the non-KV audio-side state across steps.
 
-    def _init_paged_backbone(self, vllm_config: VllmConfig, prefix: str) -> None:
-        """Construct MingTalkerPagedLM and the per-request state manager.
-
-        Called from __init__ (gated on the native-paged path) instead of
-        instantiating HF ``Qwen2Model`` + ``StaticCache``.
-        """
-        self.model = MingTalkerPagedLM(vllm_config=vllm_config, prefix=prefix, hf_config=self.llm_config)
-        self.state_manager = MingTalkerStateManager()
-        if hasattr(self, "audio_generator"):
-            self.audio_generator._model = self.model
+    def _init_paged_backbone(self, vllm_config: VllmConfig, prefix: str) -> Qwen2Model:
+        """Construct the talker LLM with vLLM's native Qwen2Model."""
+        llm_vllm_config = _replace_hf_config(vllm_config, self.llm_config)
+        return Qwen2Model(vllm_config=llm_vllm_config, prefix=maybe_prefix(prefix, "model"))
 
     def forward_step(
         self,
@@ -426,7 +346,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         runtime_additional_information: list[dict] | None = None,
         **kwargs,
     ) -> torch.Tensor | IntermediateTensors:
-        """One scheduler step over a batch of requests (replaces ``forward``).
+        """One scheduler step over a batch of requests.
 
         Flow per call:
           1. resolve which req_ids are prefill vs decode (from scheduler meta);
@@ -489,7 +409,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
                 )
             self._validate_unique_pending_requests()
 
-            groups: dict[tuple[float, float, float], list[tuple[MingTalkerRequestState, torch.Tensor]]] = {}
             result_req_ids: list[str] = []
             stop_by_req: dict[str, torch.Tensor | None] = {}
             finalized_outputs: list[tuple[str, dict[str, Any]]] = []
@@ -506,33 +425,26 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
                 if req_hidden.numel() == 0:
                     stop_by_req[req_id] = None
                     continue
-                key = (float(state.cfg), float(state.sigma), float(state.temperature))
-                groups.setdefault(key, []).append((state, req_hidden[-1]))
 
-            for grouped in groups.values():
-                states = [state for state, _ in grouped]
-                last_hidden = torch.stack([last for _, last in grouped], dim=0)
-                _gen_lat, _next_inputs, stop_out, _stop_mask = self._talker_audio_step_batch(states, last_hidden)
-                finished_mask = self._finished_mask_batch(states, stop_out)
-                finished_rows = finished_mask[: len(states)]
+                # One CFM audio step per request (no cross-request batching:
+                # that is a separate perf track under RFC #4129).
+                _gen_lat, _next_inputs, stop_out = self._talker_audio_step(state, req_hidden[-1])
+                stop_hit = bool(_stop_decision_mask(stop_out)[0])
+                finished = self._request_should_stop(stop_hit, state.step, state.min_steps, state.max_steps)
                 # Delay the stop token by one step. Within a runner step the
                 # multimodal output (``make_omni_output``) is assembled BEFORE
                 # ``compute_logits`` runs, so audio finalized here can only
                 # ship with the NEXT step's output. Emitting CONTINUE now and
-                # STOP on the following step (via the ``state.finished``
-                # branch above) guarantees the finalized audio travels with
-                # the stop-token step instead of being dropped alongside an
+                # STOP on the following step (via the ``state.finished`` branch
+                # above) guarantees the finalized audio travels with the
+                # stop-token step instead of being dropped alongside an
                 # already-finished request.
-                stop_rows = torch.full_like(stop_out[: len(states)], float("-inf"))
-                stop_rows[:, 0] = 0.0
-                finished_flags = [bool(flag) for flag in finished_rows.detach().cpu().tolist()]
-
-                for idx, state in enumerate(states):
-                    stop_logits = stop_rows[idx : idx + 1]
-                    stop_by_req[state.req_id] = stop_logits.detach()
-                    if finished_flags[idx]:
-                        output = self._finalize_request(state)
-                        finalized_outputs.append((state.req_id, output.multimodal_outputs))
+                stop_logits = torch.full_like(stop_out[:1], float("-inf"))
+                stop_logits[:, 0] = 0.0
+                stop_by_req[req_id] = stop_logits.detach()
+                if finished:
+                    output = self._finalize_request(state)
+                    finalized_outputs.append((req_id, output.multimodal_outputs))
 
             for req_id, multimodal_outputs in finalized_outputs:
                 state = self.state_manager.get(req_id)
@@ -711,14 +623,12 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         return {}
 
     def compute_logits(self, hidden_states: torch.Tensor | OmniOutput, sampling_metadata=None) -> torch.Tensor | None:
-        legacy_omni_output = isinstance(hidden_states, OmniOutput) and not self._native_paged_talker
         if isinstance(hidden_states, OmniOutput):
             hidden_states = hidden_states.text_hidden_states
         if hidden_states is None:
             return None
 
-        if self._native_paged_talker:
-            self._run_pending_audio_steps(hidden_states)
+        self._run_pending_audio_steps(hidden_states)
 
         vocab_size = max(2, int(getattr(self.llm_config, "vocab_size", 2) or 2))
         logits = torch.full(
@@ -727,10 +637,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             device=hidden_states.device,
             dtype=hidden_states.dtype,
         )
-        if legacy_omni_output:
-            logits[:, 1] = 0.0
-            return logits
-
         if not self._results_queue:
             logits[:, 0] = 1.0
             return logits
@@ -801,7 +707,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
                 multimodal_outputs["audio_latents"] = audio_latents
                 multimodal_outputs["meta"] = {"req_id": req_ids, "sparse_audio": ["1"]}
             self._audio_queue.clear()
-        elif self._native_paged_talker:
+        else:
             # The audio engine output processor remaps hidden payloads to
             # "audio". Mark non-final native steps as sparse-without-audio so
             # the runner does not send scheduled hidden states as audio chunks.
@@ -935,7 +841,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         voice: _VoiceContext,
         *,
         max_steps: int | None = None,
-    ) -> "MingTalkerRequestState":
+    ) -> MingTalkerRequestState:
         """Initialize per-request audio state at the prefill step.
 
         Builds his_lat (from prompt_wav_lat or zeros), seeds the RNG, resolves
@@ -963,51 +869,52 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
 
     def _talker_audio_step(
         self,
-        state: "MingTalkerRequestState",
+        state: MingTalkerRequestState,
         last_hidden: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Phase B for one request: CFM sample + aggregator feedback.
 
-        Reuses the existing CFMGraphExecutorPool / CFM / Aggregator. Returns
-        (gen_lat, next_inputs_embed, stop_out); advances state.his_lat / step.
-        This is the per-step body extracted from MingAudioGenerator.cfm_sample_step.
+        Runs the CFM step eagerly via ``MingAudioGenerator.cfm_sample_step``.
+        Returns (gen_lat, next_inputs_embed, stop_out); advances
+        state.his_lat / step.
         """
-        result = batched_audio_step(states=[state], last_hidden=last_hidden, audio_generator=self.audio_generator)
-        return result.gen_lat, result.next_inputs_embeds, result.stop_out
+        if state.his_lat is None:
+            raise RuntimeError(f"Ming talker state {state.req_id!r} has no latent history")
 
-    def _talker_audio_step_batch(
-        self,
-        states: list["MingTalkerRequestState"],
-        last_hidden: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Batched Phase B for compatible requests.
+        hidden = _normalize_last_hidden_for_step(last_hidden).to(device=state.his_lat.device, dtype=state.his_lat.dtype)
+        randn_tensor, sde_rnd = _sample_request_noise(
+            state,
+            steps=int(self.audio_generator._config.steps),
+            patch_size=int(self.audio_generator.patch_size),
+            latent_dim=int(state.his_lat.shape[-1]),
+            device=hidden.device,
+            dtype=hidden.dtype,
+        )
+        gen_lat, next_inputs_embed, stop_out = self.audio_generator.cfm_sample_step(
+            hidden,
+            state.his_lat,
+            cfg=state.cfg,
+            sigma=state.sigma,
+            temperature=state.temperature,
+            randn_tensor=randn_tensor,
+            sde_rnd=sde_rnd,
+        )
+        state.his_lat = self.audio_generator._update_his_lat(state.his_lat, gen_lat)
+        state.all_latents.append(gen_lat)
+        state.next_inputs_embed = next_inputs_embed
+        state.step += 1
+        return gen_lat, next_inputs_embed, stop_out
 
-        Returns (gen_lat, next_inputs_embeds, stop_out, stop_mask). ``stop_mask``
-        stays as a tensor so scheduler-facing code can avoid per-row D2H sync.
+    @staticmethod
+    def _request_should_stop(stop_hit: bool, step: int, min_steps: int, max_steps: int) -> bool:
+        """Per-request stop decision, matching the original zero-based boundary.
+
+        A model-signalled stop only takes effect after ``min_steps`` new tokens
+        (``(step - 1) > min_steps``); ``max_steps`` forces a stop regardless.
         """
-        result = batched_audio_step(states=states, last_hidden=last_hidden, audio_generator=self.audio_generator)
-        return result.gen_lat, result.next_inputs_embeds, result.stop_out, result.stop_mask
+        return (stop_hit and (step - 1) > min_steps) or (step >= max_steps)
 
-    def _finished_mask_batch(
-        self,
-        states: list["MingTalkerRequestState"],
-        stop_out: torch.Tensor,
-    ) -> torch.Tensor:
-        """Return a tensor stop mask, including max-step forced stops."""
-        mask = stop_decision_mask(stop_out)
-        min_step_mask = torch.tensor(
-            [(state.step - 1) > state.min_steps for state in states],
-            device=mask.device,
-            dtype=torch.bool,
-        )
-        max_step_mask = torch.tensor(
-            [state.step >= state.max_steps for state in states],
-            device=mask.device,
-            dtype=torch.bool,
-        )
-        return (mask[: len(states)] & min_step_mask) | max_step_mask
-
-    def _finalize_request(self, state: "MingTalkerRequestState") -> OmniOutput:
+    def _finalize_request(self, state: MingTalkerRequestState) -> OmniOutput:
         """Decode accumulated latents to waveform and build OmniOutput.
 
         Reuses self._decode_to_output / AudioVAE. Request lifecycle updates
@@ -1064,7 +971,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
                 )
             ),
             max_text_length=int(additional_info.get("max_text_length", 50)),
-            use_static_cache=bool(additional_info.get("use_static_cache", True)),
             stream_decode=bool(additional_info.get("stream_decode", True)),
         )
 
@@ -1083,13 +989,12 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         # at init and signals it via ``native_talker_prompt_wav_len``. Inject
         # the preset only when that signal is present (non-native always
         # injects); otherwise fall back to no preset so slots still match.
-        native_paged = getattr(self, "_native_paged_talker", False)
         native_slots_reserved = additional_info.get("native_talker_prompt_wav_len") is not None
         if (
             voice_name
             and spk_emb is None
             and voice_name in self.voice_presets
-            and (not native_paged or native_slots_reserved)
+            and native_slots_reserved
         ):
             preset = self.voice_presets.get(voice_name) or {}
             prompt_wav_lat = preset.get("prompt_wav_lat")
@@ -1133,87 +1038,6 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             tensors = [spk_emb]
         return [self.spk_head(t.to(device=self.device, dtype=self.dtype)) for t in tensors]
 
-    def _generate_latents(
-        self,
-        *,
-        input_ids: torch.Tensor,
-        inputs_embeds: torch.Tensor | None,
-        text: str,
-        params: _GenerationParams,
-        voice: _VoiceContext,
-    ) -> list[torch.Tensor]:
-        audio_generator = self.audio_generator
-        noise_generator = self._make_request_generator(params.seed)
-
-        if inputs_embeds is not None:
-            # Caller pre-built embeddings — run a single AR pass.
-            return audio_generator.generate_latents(
-                inputs_embeds=inputs_embeds,
-                prompt_wav_lat=voice.prompt_wav_lat,
-                max_steps=params.max_steps,
-                cfg=params.cfg,
-                sigma=params.sigma,
-                temperature=params.temperature,
-                use_static_cache=params.use_static_cache,
-                generator=noise_generator,
-            )
-
-        spk_emb = self._project_spk_emb(voice.spk_emb, voice.already_projected, params.use_zero_spk_emb)
-        text_segments = segment_and_normalize(text, max_length=params.max_text_length) if text else []
-
-        if not text_segments:
-            # vLLM passes 1D input_ids; Qwen2Model expects (batch, seq).
-            inputs_embeds = self._input_embedder()(input_ids.to(self.device)).unsqueeze(0)
-            return audio_generator.generate_latents(
-                inputs_embeds=inputs_embeds,
-                prompt_wav_lat=voice.prompt_wav_lat,
-                max_steps=params.max_steps,
-                cfg=params.cfg,
-                sigma=params.sigma,
-                temperature=params.temperature,
-                use_static_cache=params.use_static_cache,
-                generator=noise_generator,
-            )
-
-        all_latents: list[torch.Tensor] = []
-        for segment in text_segments:
-            seg_embeds, _ = build_tts_input(
-                tokenizer=self.tokenizer,
-                embed_tokens=self._input_embedder(),
-                device=self.device,
-                dtype=torch.bfloat16,
-                text=segment,
-                prompt=params.prompt,
-                spk_emb=spk_emb,
-                instruction=params.instruction,
-                prompt_text=voice.prompt_text,
-                prompt_wav_emb=voice.prompt_wav_emb,
-            )
-            effective_max_steps = audio_generator.duration_capped_steps(len(segment), params.max_steps)
-            all_latents.extend(
-                audio_generator.generate_latents(
-                    inputs_embeds=seg_embeds,
-                    prompt_wav_lat=voice.prompt_wav_lat,
-                    max_steps=effective_max_steps,
-                    cfg=params.cfg,
-                    sigma=params.sigma,
-                    temperature=params.temperature,
-                    use_static_cache=params.use_static_cache,
-                    generator=noise_generator,
-                )
-            )
-        return all_latents
-
-    def _make_request_generator(self, seed: int | None) -> torch.Generator | None:
-        if seed is None:
-            return None
-        try:
-            generator = torch.Generator(device=self.device)
-        except (RuntimeError, TypeError):
-            generator = torch.Generator()
-        generator.manual_seed(int(seed))
-        return generator
-
     def _decode_to_output(
         self,
         latents: list[torch.Tensor],
@@ -1255,27 +1079,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         if self._standalone:
             weights = self._iter_talker_safetensors()
 
-        if self._native_paged_talker:
-            return self._load_native_paged_weights(weights)
-
-        loader = AutoWeightsLoader(
-            self,
-            skip_prefixes=["audio_vae."],  # loaded separately
-            skip_substrs=["rotary_embed.inv_freq"],  # non-persistent buffer
-        )
-        loaded = loader.load_weights(weights)
-        logger.info("Loaded %d talker weights from checkpoint", len(loaded))
-
-        if self.audio_vae is not None and self._vae_weight_source is not None:
-            loaded.update(self._load_vae_weights())
-
-        # Register voice presets after all weights (incl. VAE) are loaded.
-        try:
-            self.voice_presets.load_presets_from_manifest(device=self.device, dtype=self.dtype)
-        except Exception as e:  # pragma: no cover — best-effort
-            logger.warning("Voice preset loading failed (non-fatal): %s", e)
-
-        return loaded
+        return self._load_native_paged_weights(weights)
 
     def _load_native_paged_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         model_weights, component_weights = _partition_native_paged_weights(weights)
@@ -1286,7 +1090,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             skip_substrs=["rotary_embed.inv_freq"],
         )
         loaded = loader.load_weights(component_weights)
-        model_loaded = self.model.load_weights(model_weights)
+        model_loaded = self.model.load_weights(_strip_model_prefix(model_weights))
         loaded.update(add_prefix_to_loaded_weights(model_loaded, "model"))
         logger.info("Loaded %d native-paged talker weights from checkpoint", len(loaded))
 
@@ -1374,6 +1178,99 @@ def _partition_native_paged_weights(
         else:
             component_weights.append((name, tensor))
     return model_weights, component_weights
+
+
+def _strip_model_prefix(weights: Iterable[tuple[str, torch.Tensor]]) -> Iterable[tuple[str, torch.Tensor]]:
+    for name, tensor in weights:
+        if name.startswith("model."):
+            name = name[len("model.") :]
+        yield name, tensor
+
+
+def _replace_hf_config(vllm_config: VllmConfig, hf_config: Any) -> VllmConfig:
+    """Return a vLLM config whose model_config points at the talker Qwen2 config."""
+    with_hf_config = getattr(vllm_config, "with_hf_config", None)
+    if callable(with_hf_config):
+        cloned = with_hf_config(hf_config)
+    else:
+        cloned = copy.copy(vllm_config)
+        model_config = copy.copy(vllm_config.model_config)
+        model_config.hf_config = hf_config
+        cloned.model_config = model_config
+
+    model_config = getattr(cloned, "model_config", None)
+    if hasattr(model_config, "hf_text_config"):
+        model_config.hf_text_config = hf_config
+    return cloned
+
+
+def _normalize_last_hidden_for_step(last_hidden: torch.Tensor) -> torch.Tensor:
+    """Normalize one scheduler row to the CFM conditioning shape."""
+    if last_hidden.ndim == 1:
+        return last_hidden.reshape(1, 1, -1)
+    if last_hidden.ndim == 2:
+        return last_hidden[-1:, :].unsqueeze(0)
+    if last_hidden.ndim == 3:
+        return last_hidden[:, -1:, :]
+    raise ValueError(f"last_hidden must be 1D, 2D, or 3D, got shape={tuple(last_hidden.shape)}")
+
+
+def _sample_request_noise(
+    state: MingTalkerRequestState,
+    *,
+    steps: int,
+    patch_size: int,
+    latent_dim: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    randn_tensor = _randn_for_state(
+        state,
+        (1, patch_size, latent_dim),
+        device=device,
+        dtype=dtype,
+    )
+    sde_rnd = _randn_for_state(
+        state,
+        (steps, 1, patch_size, latent_dim),
+        device=device,
+        dtype=dtype,
+    )
+    return randn_tensor, sde_rnd
+
+
+def _randn_for_state(
+    state: MingTalkerRequestState,
+    shape: tuple[int, ...],
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    generator = state.generator
+    if generator is None:
+        return torch.randn(shape, device=device, dtype=dtype)
+    try:
+        return torch.randn(shape, device=device, dtype=dtype, generator=generator)
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Ming talker RNG for request {state.req_id!r} is not compatible with sampling on device {device}"
+        ) from exc
+
+
+def _stop_decision_mask(stop_out: torch.Tensor) -> torch.Tensor:
+    if stop_out.shape[-1] < 2:
+        raise ValueError(f"stop_out last dimension must be at least 2, got shape={tuple(stop_out.shape)}")
+
+    rows = stop_out.reshape(-1, stop_out.shape[-1])[:, :2]
+    sums = rows.sum(dim=-1)
+    prob_like = (rows >= 0).all(dim=-1) & (rows <= 1).all(dim=-1) & torch.isclose(
+        sums,
+        torch.ones_like(sums),
+        atol=1e-3,
+    )
+    prob_stop = rows[:, 1] > 0.5
+    logit_stop = rows[:, 1] > rows[:, 0]
+    return torch.where(prob_like, prob_stop, logit_stop)
 
 
 def _optional_int(value: Any) -> int | None:

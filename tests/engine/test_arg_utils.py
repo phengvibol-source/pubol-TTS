@@ -177,22 +177,6 @@ def test_qwen3_tts_code2wav_injects_max_position_embeddings(monkeypatch):
     }
 
 
-def test_ming_talker_native_paged_reaches_model_config(monkeypatch):
-    captured: dict[str, object] = {}
-    baseline_config = Mock()
-
-    monkeypatch.setattr(EngineArgs, "create_model_config", lambda _self: baseline_config)
-    monkeypatch.setattr(
-        OmniModelConfig,
-        "from_vllm_model_config",
-        classmethod(lambda cls, model_config, **omni_kwargs: captured.update(omni_kwargs) or model_config),
-    )
-
-    OmniEngineArgs(ming_talker_native_paged=True).create_model_config()
-
-    assert captured["ming_talker_native_paged"] is True
-
-
 def test_stage_specific_text_config_override():
     """Stage swap must refresh hf_text_config, dependent attrs, and model_arch_config."""
     vllm_config = EngineArgs().create_model_config()
@@ -243,10 +227,31 @@ def test_stage_specific_text_config_override():
     assert omni_config.get_head_size() == talker_head_dim
 
 
-def test_ming_talker_text_config_uses_nested_qwen2_llm_config():
+def test_ming_talker_text_config_uses_nested_qwen2_llm_config(monkeypatch):
     """Ming talker stage sizing must come from talker_config.llm_config."""
-    vllm_config = EngineArgs().create_model_config()
-    original_mac = vllm_config.model_arch_config
+    original_mac = SimpleNamespace(
+        vocab_size=151936,
+        total_num_attention_heads=32,
+        total_num_kv_heads=8,
+        head_size=128,
+    )
+    vllm_config = SimpleNamespace(
+        model="dummy-ming",
+        hf_config=SimpleNamespace(
+            architectures=["MingFlashOmniTalkerForConditionalGeneration"],
+            model_type="ming_flash_omni",
+        ),
+        hf_text_config=SimpleNamespace(),
+        model_arch_config=original_mac,
+        disable_sliding_window=False,
+        original_max_model_len=None,
+        max_model_len=None,
+    )
+    monkeypatch.setattr(
+        OmniModelConfig,
+        "get_and_verify_max_len",
+        lambda self, _original_max_model_len: self.hf_text_config.max_position_embeddings,
+    )
 
     talker_llm_config = {
         "vocab_size": original_mac.vocab_size,
@@ -260,9 +265,7 @@ def test_ming_talker_text_config_uses_nested_qwen2_llm_config():
         "sliding_window": 2048,
     }
     vllm_config.hf_text_config = SimpleNamespace()
-    vllm_config.hf_config.talker_config = MingFlashOmniTalkerConfig(
-        llm_config=talker_llm_config
-    )
+    vllm_config.hf_config.talker_config = MingFlashOmniTalkerConfig(llm_config=talker_llm_config)
 
     omni_config = OmniModelConfig.from_vllm_model_config(
         vllm_config,

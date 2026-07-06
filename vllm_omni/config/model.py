@@ -138,7 +138,6 @@ class OmniModelConfig(ModelConfig):
     omni_kv_config: dict | None = None
     codec_frame_rate_hz: float | None = None
     task_type: str | None = None
-    ming_talker_native_paged: bool = False
     enable_sleep_mode: bool = False
     has_sampling_extra_args: bool = False
 
@@ -214,14 +213,7 @@ class OmniModelConfig(ModelConfig):
             return get_hf_text_config(self.hf_config)
 
     def _draw_ming_talker_text_config(self):
-        """Resolve the standalone Ming talker Qwen2 config before model load.
-
-        Ming-flash-omni checkpoints store the talker LLM config under
-        ``talker/llm/config.json`` when the root config is thinker/Bailing-only.
-        The AR runner sizes its preallocated ``inputs_embeds`` buffer from
-        ``hf_text_config`` before constructing the model, so it must see this
-        talker-specific hidden size instead of the root thinker hidden size.
-        """
+        """Resolve the Ming talker Qwen2 config before model construction."""
         try:
             from transformers import Qwen2Config
 
@@ -243,7 +235,6 @@ class OmniModelConfig(ModelConfig):
         if not isinstance(model_path, str) or not model_path:
             return None
 
-        # Local checkpoint directory: read talker/llm/config.json off disk.
         if os.path.isdir(model_path):
             talker_dir = os.path.join(model_path, "talker")
             if not os.path.isdir(talker_dir):
@@ -259,17 +250,14 @@ class OmniModelConfig(ModelConfig):
                     if text_config is not None:
                         return text_config
 
-            llm_dir = os.path.join(talker_dir, "llm")
-            if os.path.isdir(llm_dir):
-                try:
-                    return Qwen2Config.from_pretrained(llm_dir)
-                except Exception:
-                    return None
+                llm_dir = os.path.join(talker_dir, "llm")
+                if os.path.isdir(llm_dir):
+                    try:
+                        return Qwen2Config.from_pretrained(llm_dir)
+                    except Exception:
+                        return None
             return None
 
-        # HF repo id (cached or downloadable): resolve the talker LLM config via
-        # its subfolder. transformers reads it from the local HF cache first, so
-        # this works offline once the checkpoint is cached.
         for loader, subfolder in (
             (MingFlashOmniTalkerConfig, "talker"),
             (Qwen2Config, "talker/llm"),

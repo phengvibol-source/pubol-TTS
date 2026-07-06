@@ -63,15 +63,6 @@ class DummyTalkerMTP(torch.nn.Module):
         return new_embeds, codes
 
 
-class FinishHookModel(torch.nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.finished_calls = []
-
-    def on_requests_finished(self, finished_req_ids):
-        self.finished_calls.append(set(finished_req_ids))
-
-
 class CaptureTalkerMTP(torch.nn.Module):
     """A fake talker_mtp module that records sampling kwargs."""
 
@@ -200,15 +191,6 @@ def _make_runner_for_mimo(req_id="r_mimo"):
     runner.requests = {req_id: req_state}
 
     return runner
-
-
-def test_notify_model_requests_finished_calls_model_hook():
-    runner = object.__new__(OmniGPUModelRunner)
-    runner.model = FinishHookModel()
-
-    runner._notify_model_requests_finished(["req-a", "req-b"])
-
-    assert runner.model.finished_calls == [{"req-a", "req-b"}]
 
 
 def test_talker_mtp_forward_cpu_updates_inputs_and_info(monkeypatch):

@@ -70,19 +70,6 @@ def _resolve_model_config(container: Any | None) -> Any | None:
     return getattr(vllm_config, "model_config", None)
 
 
-def ming_talker_native_paged_enabled(container: Any | None = None) -> bool:
-    """Return whether Ming talker native-paged scheduling is enabled."""
-    env = os.environ.get("VLLM_OMNI_MING_TALKER_NATIVE_PAGED")
-    if env is not None:
-        return env.lower() in ("1", "true", "yes", "on")
-
-    model_config = _resolve_model_config(container)
-    raw = getattr(model_config, "ming_talker_native_paged", None)
-    if raw is None:
-        raw = getattr(getattr(model_config, "hf_config", None), "ming_talker_native_paged", False)
-    return bool(raw)
-
-
 def get_ming_talker_tokenizer(container: Any | None) -> Any | None:
     """Return a cached talker tokenizer from a stage/server container if possible."""
     if container is None:
@@ -96,12 +83,35 @@ def get_ming_talker_tokenizer(container: Any | None) -> Any | None:
     if not tokenizer_path:
         return None
 
-    try:
-        from transformers import AutoTokenizer
+    from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, trust_remote_code=True)
-    except Exception as exc:
-        logger.warning("Failed to resolve Ming talker tokenizer from %s: %s", tokenizer_path, exc)
+    tokenizer = None
+    if os.path.isdir(tokenizer_path):
+        for candidate in (
+            os.path.join(tokenizer_path, "talker", "llm"),
+            os.path.join(tokenizer_path, "llm"),
+            tokenizer_path,
+        ):
+            if not os.path.isdir(candidate):
+                continue
+            try:
+                tokenizer = AutoTokenizer.from_pretrained(candidate, trust_remote_code=True)
+                break
+            except Exception:
+                continue
+    else:
+        for subfolder in ("talker/llm", "llm", None):
+            try:
+                kwargs = {"trust_remote_code": True}
+                if subfolder is not None:
+                    kwargs["subfolder"] = subfolder
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_path, **kwargs)
+                break
+            except Exception:
+                continue
+
+    if tokenizer is None:
+        logger.warning("Failed to resolve Ming talker tokenizer from %s", tokenizer_path)
         return None
 
     try:
@@ -215,7 +225,7 @@ def build_ming_talker_prompt_token_ids_for_info(
     )
 
     # Preset metadata resolved from the talker's sidecar (see
-    # _stamp_native_talker_voice_meta) overrides the request fields so the
+    # stamp_ming_talker_voice_meta) overrides the request fields so the
     # slot count includes the preset's prompt_wav frames.
     native_prompt_text = additional_info.get("native_talker_prompt_text")
     prompt_text = native_prompt_text if native_prompt_text is not None else additional_info.get("prompt_text", None)
@@ -236,7 +246,7 @@ def build_ming_talker_prompt_token_ids_for_info(
     )
 
 
-def _stamp_native_talker_voice_meta(request_info: dict[str, Any], *, stage_client: Any | None) -> None:
+def stamp_ming_talker_voice_meta(request_info: dict[str, Any], *, stage_client: Any | None) -> None:
     """Record voice-preset prompt metadata onto the talker request.
 
     On the native-paged path the input processor must reserve prompt-KV slots
@@ -247,8 +257,6 @@ def _stamp_native_talker_voice_meta(request_info: dict[str, Any], *, stage_clien
     whether to inject the preset — if the sidecar is missing nothing is
     stamped and the talker safely falls back to no preset (matching slots).
     """
-    if not ming_talker_native_paged_enabled(stage_client):
-        return
     if request_info.get("native_talker_prompt_wav_len") is not None:
         return
     # An explicitly provided reference voice is handled directly by both sides.
@@ -277,15 +285,13 @@ def _resolve_ming_talker_prompt_token_ids(
     additional_info: dict[str, Any],
     stage_client: Any | None,
 ) -> list[int]:
-    if not ming_talker_native_paged_enabled(stage_client):
-        return [0]
     prompt_ids = build_ming_talker_prompt_token_ids_for_info(
         text=text,
         additional_info=additional_info,
         tokenizer=get_ming_talker_tokenizer(stage_client),
     )
     if prompt_ids is None:
-        logger.warning("Ming native-paged talker could not build exact prompt slots; falling back to one dummy token")
+        logger.warning("Ming talker could not build exact prompt slots; falling back to one dummy token")
         return [0]
     return prompt_ids
 
@@ -746,7 +752,7 @@ def _build_talker_inputs(
             "max_text_length": additional_info.get("max_text_length", 50),
         }
 
-        _stamp_native_talker_voice_meta(talker_info, stage_client=stage_client)
+        stamp_ming_talker_voice_meta(talker_info, stage_client=stage_client)
         prompt_token_ids = _resolve_ming_talker_prompt_token_ids(
             text=generated_text,
             additional_info={**additional_info, **talker_info},
@@ -788,5 +794,5 @@ __all__ = [
     "thinker2talker_token_only",
     "build_ming_talker_prompt_token_ids_for_info",
     "get_ming_talker_tokenizer",
-    "ming_talker_native_paged_enabled",
+    "stamp_ming_talker_voice_meta",
 ]
