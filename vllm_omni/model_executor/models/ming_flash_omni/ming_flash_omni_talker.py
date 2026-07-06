@@ -480,10 +480,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
 
     def _validate_native_hidden_states(self, hidden_states: torch.Tensor) -> None:
         if not isinstance(hidden_states, torch.Tensor):
-            raise RuntimeError(
-                "Ming native talker expected tensor hidden states, "
-                f"got {type(hidden_states).__name__}"
-            )
+            raise RuntimeError(f"Ming native talker expected tensor hidden states, got {type(hidden_states).__name__}")
         if hidden_states.ndim != 2:
             raise RuntimeError(
                 "Ming native talker hidden-state shape mismatch: "
@@ -504,10 +501,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             else:
                 seen.add(req_id)
         if duplicates:
-            raise RuntimeError(
-                "Ming native talker duplicate scheduler rows: "
-                f"request_ids={duplicates}"
-            )
+            raise RuntimeError(f"Ming native talker duplicate scheduler rows: request_ids={duplicates}")
 
     @staticmethod
     def _make_stop_token_logits(reference: torch.Tensor) -> torch.Tensor:
@@ -990,12 +984,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         # the preset only when that signal is present (non-native always
         # injects); otherwise fall back to no preset so slots still match.
         native_slots_reserved = additional_info.get("native_talker_prompt_wav_len") is not None
-        if (
-            voice_name
-            and spk_emb is None
-            and voice_name in self.voice_presets
-            and native_slots_reserved
-        ):
+        if voice_name and spk_emb is None and voice_name in self.voice_presets and native_slots_reserved:
             preset = self.voice_presets.get(voice_name) or {}
             prompt_wav_lat = preset.get("prompt_wav_lat")
             prompt_wav_emb = preset.get("prompt_wav_emb")
@@ -1263,10 +1252,14 @@ def _stop_decision_mask(stop_out: torch.Tensor) -> torch.Tensor:
 
     rows = stop_out.reshape(-1, stop_out.shape[-1])[:, :2]
     sums = rows.sum(dim=-1)
-    prob_like = (rows >= 0).all(dim=-1) & (rows <= 1).all(dim=-1) & torch.isclose(
-        sums,
-        torch.ones_like(sums),
-        atol=1e-3,
+    prob_like = (
+        (rows >= 0).all(dim=-1)
+        & (rows <= 1).all(dim=-1)
+        & torch.isclose(
+            sums,
+            torch.ones_like(sums),
+            atol=1e-3,
+        )
     )
     prob_stop = rows[:, 1] > 0.5
     logit_stop = rows[:, 1] > rows[:, 0]

@@ -190,10 +190,7 @@ class OmniModelConfig(ModelConfig):
         # transformers' get_text_config method is used to get the text config from thinker_config.
         # to handle the case that each model stage has their own text config,
         # we need to draw the text config from the corresponding model stage.
-        if (
-            self.model_arch == "MingFlashOmniTalkerForConditionalGeneration"
-            and self.hf_config_name == "talker_config"
-        ):
+        if self.model_arch == "MingFlashOmniTalkerForConditionalGeneration" and self.hf_config_name == "talker_config":
             ming_talker_text_config = self._draw_ming_talker_text_config()
             if ming_talker_text_config is not None:
                 return ming_talker_text_config

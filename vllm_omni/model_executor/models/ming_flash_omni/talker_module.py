@@ -625,9 +625,7 @@ class MingAudioGenerator:
             )
         else:
             if tuple(randn_tensor.shape) != expected_randn_shape:
-                raise ValueError(
-                    f"randn_tensor shape must be {expected_randn_shape}, got {tuple(randn_tensor.shape)}"
-                )
+                raise ValueError(f"randn_tensor shape must be {expected_randn_shape}, got {tuple(randn_tensor.shape)}")
             randn_tensor = randn_tensor.to(device=last_hidden_state.device, dtype=last_hidden_state.dtype)
 
         t = get_epss_timesteps(self._config.steps, device=last_hidden_state.device, dtype=last_hidden_state.dtype)
