@@ -31,6 +31,8 @@ from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 logger = init_logger(__name__)
 
+_OBJECT_STORAGE_SCHEMES = ("s3://", "gs://", "az://")
+
 
 class OmniEngineDeadError(EngineDeadError):
     _DEFAULT_MESSAGE = EngineDeadError().args[0]
@@ -59,6 +61,14 @@ def _weak_shutdown_engine(engine: AsyncOmniEngine) -> None:
 
 def omni_snapshot_download(model_id: str) -> str:
     if os.path.exists(model_id):
+        return model_id
+
+    # Object-storage models must remain URIs until each stage constructs its
+    # ModelConfig. vLLM then materializes only config/tokenizer files locally
+    # and keeps the URI in model_weights for Run:AI streaming. Treating the URI
+    # as a Hugging Face repo here either fails validation or downloads through
+    # the wrong backend before the stage processes are created.
+    if model_id.lower().startswith(_OBJECT_STORAGE_SCHEMES):
         return model_id
 
     # TODO: this is just a workaround for quickly use modelscope, we should support
