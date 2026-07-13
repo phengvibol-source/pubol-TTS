@@ -68,12 +68,14 @@ nav:
         - Hybrid Sharded Data Parallel: user_guide/diffusion/parallelism/hsdp.md
         - Sequence Parallel: user_guide/diffusion/parallelism/sequence_parallel.md
         - Tensor Parallel: user_guide/diffusion/parallelism/tensor_parallel.md
-        - VAE Parallelism: user_guide/diffusion/parallelism/vae_parallelism.md
+        - Pipeline Parallel: user_guide/diffusion/parallelism/pipeline_parallel.md
+        - VAE Parallelism: user_guide/diffusion/parallelism/vae_parallel.md
       - CPU Offloading: user_guide/diffusion/cpu_offload_diffusion.md
       - LoRA: user_guide/diffusion/lora.md
       - Custom Pipeline: features/custom_pipeline.md
       - Request-Level Batching: user_guide/diffusion/request_batching.md
       - Step Execution: user_guide/diffusion/step_execution.md
+      - MoT Kernel Configs: user_guide/diffusion/mot_config.md
     - Quantization:
       - Overview: user_guide/quantization/overview.md
       - Online Quantization: user_guide/quantization/online.md
@@ -94,6 +96,9 @@ nav:
     - contributing/README.md
     - glob: contributing/*
       flatten_single_child_sections: true
+      ignore:
+        - README.md
+        - DOCS_GUIDE.md
   - Model Implementation:
     - contributing/model/README.md
     - contributing/model/adding_omni_model.md
@@ -103,6 +108,9 @@ nav:
   - Design Documents:
     - design/index.md
     - design/architecture_overview.md
+    - design/metrics.md
+    - design/qwen3_omni_tts_performance_optimization.md
+    - design/world_action_model_analysis.md
     - Feature Design:
       - design/feature/disaggregated_inference.md
       - design/feature/ray_based_execution.md
@@ -117,7 +125,7 @@ nav:
       - design/feature/cache_dit.md
       - design/feature/teacache.md
       - design/feature/async_chunk.md
-      - design/feature/vae_parallel.md
+      - design/feature/pipeline_parallel.md
       - design/feature/diffusion_step_execution.md
       - design/feature/diffusion_request_level_batching.md
       - design/feature/diffusion_continuous_batching.md
