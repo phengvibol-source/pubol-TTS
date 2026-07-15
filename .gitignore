@@ -276,8 +276,3 @@ tests/.ci_generated/
 
 # Local Lance precision-matching dump scripts (not part of the repo)
 lance_compare/
-
-# Local session/tracking files (not part of the repo)
-dots_tts_notes.md
-runpod_voxcpm2_setup.md
-scratch_*
