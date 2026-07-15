@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import huggingface_hub
 from vllm.logger import init_logger
+from vllm.transformers_utils.runai_utils import is_runai_obj_uri
 from vllm.v1.engine.exceptions import EngineDeadError, EngineGenerateError
 
 from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
@@ -30,8 +31,6 @@ from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.utils.tracking_parser import TrackingNamespace
 
 logger = init_logger(__name__)
-
-_OBJECT_STORAGE_SCHEMES = ("s3://", "gs://", "az://")
 
 
 class OmniEngineDeadError(EngineDeadError):
@@ -68,7 +67,7 @@ def omni_snapshot_download(model_id: str) -> str:
     # and keeps the URI in model_weights for Run:AI streaming. Treating the URI
     # as a Hugging Face repo here either fails validation or downloads through
     # the wrong backend before the stage processes are created.
-    if model_id.lower().startswith(_OBJECT_STORAGE_SCHEMES):
+    if is_runai_obj_uri(model_id):
         return model_id
 
     # TODO: this is just a workaround for quickly use modelscope, we should support
