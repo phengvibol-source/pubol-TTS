@@ -9,19 +9,25 @@ import torch
 from pytest_mock import MockerFixture
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
+from vllm_omni.config.resolver import (
+    OmniConfigResolveRequest,
+    _convert_dataclasses_to_dict,
+    _filter_dict_like_object,
+    resolve_model_config_path,
+    resolve_omni_config,
+)
+from vllm_omni.config.resolver import (
+    _filter_stages as filter_stages,
+)
+from vllm_omni.config.resolver import (
+    _load_stage_configs_from_yaml as load_stage_configs_from_yaml,
+)
 from vllm_omni.config.yaml_util import create_config
 from vllm_omni.diffusion.data import OmniDiffusionConfig
 from vllm_omni.engine.arg_utils import OmniEngineArgs
-from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.entrypoints.utils import (
-    _convert_dataclasses_to_dict,
-    _filter_dict_like_object,
     coerce_param_message_types,
     filter_dataclass_kwargs,
-    filter_stages,
-    load_and_resolve_stage_configs,
-    load_stage_configs_from_yaml,
-    resolve_model_config_path,
 )
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
@@ -162,7 +168,7 @@ class TestFilterDictLikeObject:
             "normal": "value",
         }
 
-        mocker.patch("vllm_omni.entrypoints.utils.logger")
+        mocker.patch("vllm_omni.config.resolver.logger")
         result = _filter_dict_like_object(input_dict)
 
         # Normal key should exist
@@ -184,7 +190,7 @@ class TestFilterDictLikeObject:
             "normal": "value",
         }
 
-        mocker.patch("vllm_omni.entrypoints.utils.logger")
+        mocker.patch("vllm_omni.config.resolver.logger")
         result = _filter_dict_like_object(input_dict)
 
         # Callable should be filtered
@@ -204,7 +210,7 @@ class TestConvertDataclassesToDict:
             "callable": lambda x: x,
         }
 
-        mocker.patch("vllm_omni.entrypoints.utils.logger")
+        mocker.patch("vllm_omni.config.resolver.logger")
         result = _convert_dataclasses_to_dict(input_dict)
 
         # Callable should be filtered out by _filter_dict_like_object
@@ -287,15 +293,15 @@ class TestResolveModelConfigPath:
     def test_glm_image_diffusers_format_resolution(self, mocker: MockerFixture):
         """Test GlmImagePipeline diffusers class resolves to glm_image config."""
         mocker.patch(
-            "vllm_omni.entrypoints.utils.file_or_path_exists",
+            "vllm_omni.config.resolver.file_or_path_exists",
             return_value=True,
         )
         mocker.patch(
-            "vllm_omni.entrypoints.utils._try_get_class_name_from_diffusers_config",
+            "vllm_omni.config.resolver._try_get_class_name_from_diffusers_config",
             return_value="GlmImagePipeline",
         )
         mocker.patch(
-            "vllm_omni.entrypoints.utils.current_omni_platform.get_default_stage_config_path",
+            "vllm_omni.config.resolver.current_omni_platform.get_default_stage_config_path",
             return_value="vllm_omni/model_executor/stage_configs",
         )
 
@@ -314,23 +320,19 @@ class TestResolveModelConfigPath:
         assert "glm_image.yaml" in result
 
 
-class TestLoadAndResolveStageConfigs:
-    def test_load_and_resolve_with_kwargs(self, mocker: MockerFixture):
+class TestResolveOmniConfig:
+    def test_load_and_resolve_with_kwargs(self):
         """Ensure that dtype survives default stage creation."""
         kwargs = {"dtype": torch.float32}
-        mocker.patch("vllm_omni.entrypoints.utils.resolve_model_config_path", return_value=None)
-        mocker.patch("vllm_omni.entrypoints.utils.load_stage_configs_from_model", return_value=([], None))
-
-        config_path, stage_configs, _ = load_and_resolve_stage_configs(
-            model="black-forest-labs/FLUX.2-klein-4B",
-            stage_configs_path=None,
-            kwargs=kwargs,
-            trust_remote_code=False,
-            default_stage_cfg_factory=lambda: AsyncOmniEngine._create_default_diffusion_stage_cfg(kwargs),
+        resolved = resolve_omni_config(
+            OmniConfigResolveRequest(
+                model="black-forest-labs/FLUX.2-klein-4B",
+                cli_overrides=kwargs,
+            )
         )
-        assert config_path is None
-        assert len(stage_configs) == 1
-        assert "dtype" in stage_configs[0]["engine_args"]
+        assert resolved.config_path is None
+        assert len(resolved.stage_configs) == 1
+        assert "dtype" in resolved.stage_configs[0]["engine_args"]
 
     def test_stage_configs_path_promotes_new_deploy_yaml_without_expanding_replicas(
         self, tmp_path, mocker: MockerFixture
@@ -352,15 +354,16 @@ class TestLoadAndResolveStageConfigs:
             ),
         ]
         load_stage_configs = mocker.patch(
-            "vllm_omni.entrypoints.utils.load_stage_configs_from_model",
+            "vllm_omni.config.resolver._load_stage_configs_from_model",
             return_value=(returned_stage_configs, None),
         )
 
-        config_path, stage_configs, _ = load_and_resolve_stage_configs(
-            model="dummy-model",
-            stage_configs_path=str(deploy_path),
-            kwargs={},
-            trust_remote_code=True,
+        resolved = resolve_omni_config(
+            OmniConfigResolveRequest(
+                model="dummy-model",
+                legacy_stage_configs_path=str(deploy_path),
+                trust_remote_code=True,
+            )
         )
 
         load_stage_configs.assert_called_once_with(
@@ -371,10 +374,10 @@ class TestLoadAndResolveStageConfigs:
             stage_overrides=None,
             strategy_config_path=None,
         )
-        assert config_path == str(deploy_path)
-        assert len(stage_configs) == 2
-        assert stage_configs[1].runtime.num_replicas == 3
-        assert stage_configs[1].runtime.devices == "1,2,3"
+        assert resolved.config_path == str(deploy_path)
+        assert len(resolved.stage_configs) == 2
+        assert resolved.stage_configs[1].runtime.num_replicas == 3
+        assert resolved.stage_configs[1].runtime.devices == "1,2,3"
 
     def test_filter_stages_selects_mode_stages_without_mutating_stage_config(self, tmp_path):
         config_path = tmp_path / "deploy.yaml"
@@ -434,7 +437,7 @@ class TestLoadStageConfigsFromYaml:
             }
         )
         mocker.patch(
-            "vllm_omni.entrypoints.utils.load_yaml_config",
+            "vllm_omni.config.resolver.load_yaml_config",
             return_value=yaml_config,
         )
 
@@ -469,7 +472,7 @@ class TestLoadStageConfigsFromYaml:
             }
         )
         mocker.patch(
-            "vllm_omni.entrypoints.utils.load_yaml_config",
+            "vllm_omni.config.resolver.load_yaml_config",
             return_value=yaml_config,
         )
 
