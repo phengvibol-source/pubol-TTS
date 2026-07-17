@@ -219,6 +219,20 @@ class TestFlattenPayload:
         flat = flatten_payload(nested)
         assert set(flat.keys()) == {"codes.audio", "latent", "meta.finished"}
 
+    def test_pd_sampler_state_is_flattened_for_tensor_only_wire(self):
+        generator_state = torch.tensor([1, 2, 3], dtype=torch.uint8)
+        flat = flatten_payload(
+            {
+                "pd_sampler": {
+                    "main_generator_state": generator_state,
+                    "seed": 123,
+                }
+            }
+        )
+        assert torch.equal(flat["pd_sampler.main_generator_state"], generator_state)
+        assert flat["pd_sampler.seed"] == 123
+        assert "pd_sampler" not in flat
+
 
 class TestUnflattenPayload:
     def test_basic_dotted_to_nested(self):
@@ -354,6 +368,22 @@ class TestSerializeDeserializePayload:
         assert torch.equal(restored["hidden_states"]["output"], torch.tensor([1.0]))
         assert torch.equal(restored["hidden_states"]["layers"][0], torch.tensor([2.0]))
         assert torch.equal(restored["hidden_states"]["layers"][24], torch.tensor([3.0]))
+
+    def test_pd_sampler_round_trip(self):
+        generator_state = torch.tensor([4, 5, 6], dtype=torch.uint8)
+        wire = serialize_payload(
+            {
+                "pd_sampler": {
+                    "main_generator_state": generator_state,
+                    "seed": 456,
+                }
+            }
+        )
+        assert wire is not None
+        assert set(wire.entries) == {"pd_sampler.main_generator_state", "pd_sampler.seed"}
+        restored = deserialize_payload(wire)
+        assert torch.equal(restored["pd_sampler"]["main_generator_state"], generator_state)
+        assert restored["pd_sampler"]["seed"] == 456
 
     def test_tensor_dtype_preserved(self):
         # bfloat16 excluded: numpy() doesn't support it; callers must cast before serializing.

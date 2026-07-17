@@ -1,11 +1,12 @@
 # Qwen3-TTS deploy: talker → code2wav via shared-memory chunk streaming.
-# Verified on 1x H100.
+# Layout: talker on GPU0, code2wav on GPU1 (2x GPU; token2wave on its own card).
+# Params (max_num_seqs / gpu_memory_utilization) aligned with qwen3_tts_pd_1p1d.yaml
+# so single-instance vs 1P1D-PD is an apples-to-apples comparison.
 #
 # Fields omitted from a stage fall back to StageDeployConfig defaults (see
 # vllm_omni/config/stage_config.py). Notable choices for this model:
-#   * Stage 0 (talker) sets max_num_batched_tokens=512 for async-chunk
-#     latency tuning (not correctness) — small per-step batches keep
-#     first-chunk latency low.
+#   * Stage 0 (talker) sets max_num_batched_tokens=4096, aligned with the
+#     1P1D prefill/decode stages (not 32k) for a fair comparison.
 #   * Stage 1 (code2wav) sets max_num_batched_tokens=65536 for correctness:
 #     codec prefill length (Q * num_frames) exceeds the 32k default.
 #   * Stage 0 does not set enforce_eager — talker runs cudagraph by default.
@@ -35,8 +36,8 @@ connectors:
 
 stages:
   - stage_id: 0
-    max_num_seqs: 64
-    gpu_memory_utilization: 0.3
+    max_num_seqs: 256
+    gpu_memory_utilization: 0.6
     trust_remote_code: true
     # Prefix caching on by default. The HS opt-out (talker only consumes the
     # last token's hidden state) and deferred mm-output writes added in this
@@ -45,7 +46,7 @@ stages:
     # Disable explicitly if memory headroom is tight on a single-GPU deploy.
     enable_prefix_caching: false
     async_scheduling: true
-    max_num_batched_tokens: 32768
+    max_num_batched_tokens: 4096
     max_model_len: 4096
     devices: "0"
     output_connectors:
@@ -67,8 +68,8 @@ stages:
 
   - stage_id: 1
     # Tuned for Base voice clone; CustomVoice / VoiceDesign are TTFA-optimal at 1.
-    max_num_seqs: 64
-    gpu_memory_utilization: 0.3
+    max_num_seqs: 128
+    gpu_memory_utilization: 0.5
     enforce_eager: false
     trust_remote_code: true
     enable_prefix_caching: false
@@ -80,7 +81,7 @@ stages:
     # async_chunk appends windows per step; max_model_len must cover the
     # accumulated flat codec stream.
     max_model_len: 65536
-    devices: "0"
+    devices: "1"
     input_connectors:
       from_stage_0: connector_of_shared_memory
     default_sampling_params:

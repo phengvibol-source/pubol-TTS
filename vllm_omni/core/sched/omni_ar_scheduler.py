@@ -77,6 +77,13 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
         # Track requests that have already triggered prefill transfer to avoid duplicates
         self.transfer_triggered_requests: set[str] = set()
+        # Emit one producer-complete event so Orchestrator can submit the
+        # decode worker before the consumer's KV extraction acknowledgement.
+        self._pd_prefill_submit_ready_requests: set[str] = set()
+        # The KV extraction acknowledgement can arrive in a later scheduler
+        # step than the model output. Retain the Qwen3-TTS PD runtime payload
+        # until it can be attached to that kv_ready event.
+        self._kv_ready_multimodal_output_by_req: dict[str, dict[str, Any]] = {}
 
         # Cache per-request flag to avoid repeated deserialization of additional_information
         self._omits_kv_transfer_cache: dict[str, bool] = {}
@@ -100,6 +107,11 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # Output placeholders are zero when async scheduling isn't used
         return request.num_computed_tokens - request.num_output_placeholders
 
+    def _uses_native_pd_kv_transfer(self) -> bool:
+        """Whether upstream vLLM's KV connector owns this P/D handoff."""
+        kv_transfer_config = getattr(self.vllm_config, "kv_transfer_config", None)
+        return getattr(kv_transfer_config, "kv_role", None) == "kv_producer"
+
     def _get_kv_transfer_criteria(self) -> dict | None:
         # Note: vllm_config is available in Scheduler after super().__init__
         if not hasattr(self, "vllm_config"):
@@ -108,9 +120,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         omni_kv_config = getattr(self.vllm_config.model_config, "omni_kv_config", None)
         if omni_kv_config:
             if isinstance(omni_kv_config, dict):
-                return omni_kv_config.get("kv_transfer_criteria", None)
+                criteria = omni_kv_config.get("kv_transfer_criteria", None)
             else:
-                return getattr(omni_kv_config, "kv_transfer_criteria", None)
+                criteria = getattr(omni_kv_config, "kv_transfer_criteria", None)
+            if criteria:
+                return criteria
+        # Mooncake P/D owns KV movement in its native connector, not in the
+        # OmniKVTransferManager. It still needs a scheduler stop boundary.
+        if self._uses_native_pd_kv_transfer():
+            return {"type": "prefill_finished", "stop_after_transfer": True}
         return None
 
     def _request_omits_kv_transfer_to_next_stage(self, request: Request) -> bool:
@@ -175,17 +193,19 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         if criteria_type == "prefill_finished":
             if confirmed_computed >= request.num_prompt_tokens:
                 self.transfer_triggered_requests.add(request.request_id)
+                if self._uses_native_pd_kv_transfer():
+                    # Mooncake's vLLM connector exports and retains its own
+                    # KV blocks in _connector_finished(). Do not also queue a
+                    # CPU OmniKVTransferManager copy or treat its local return
+                    # value as a consumer-pull acknowledgement.
+                    self._pd_prefill_submit_ready_requests.add(request.request_id)
+                    return bool(stop_decode_on_trigger)
+
                 self._mark_request_for_kv_transfer(request.request_id, confirmed_computed)
                 actually_queued = request.request_id in self.requests_needing_kv_transfer
-
-                if stop_decode_on_trigger and actually_queued:
-                    # Defer the stop until KV extraction completes so that
-                    # the kv_ready signal can be emitted while the request
-                    # is still alive.  The request will be stopped on the
-                    # next scheduler step after extraction ack arrives.
-                    self.pending_stop_after_extraction.add(request.request_id)
-
-                return False
+                if actually_queued:
+                    self._pd_prefill_submit_ready_requests.add(request.request_id)
+                return bool(stop_decode_on_trigger and actually_queued)
 
         elif criteria_type == "special_token":
             target_token_id = self.kv_transfer_criteria.get("token_id")
@@ -199,13 +219,15 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 except ValueError:
                     snapshot_len = confirmed_computed
 
+                if self._uses_native_pd_kv_transfer():
+                    self._pd_prefill_submit_ready_requests.add(request.request_id)
+                    return bool(stop_decode_on_trigger)
+
                 self._mark_request_for_kv_transfer(request.request_id, snapshot_len)
                 actually_queued = request.request_id in self.requests_needing_kv_transfer
-
-                if stop_decode_on_trigger and actually_queued:
-                    self.pending_stop_after_extraction.add(request.request_id)
-
-                return False
+                if actually_queued:
+                    self._pd_prefill_submit_ready_requests.add(request.request_id)
+                return bool(stop_decode_on_trigger and actually_queued)
 
         return False
 
@@ -277,6 +299,22 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 new_list.append(omni_nr)
 
             scheduler_output.scheduled_new_reqs = new_list  # type: ignore[assignment]
+
+            cached_reqs = scheduler_output.scheduled_cached_reqs
+            cached_all_token_ids = dict(getattr(cached_reqs, "all_token_ids", {}) or {})
+            for cached_req_id in getattr(cached_reqs, "req_ids", ()) or ():
+                if cached_req_id in cached_all_token_ids:
+                    continue
+                cached_request = self.requests.get(cached_req_id)
+                if cached_request is None:
+                    continue
+                live_all_token_ids = getattr(cached_request, "_all_token_ids", None)
+                if live_all_token_ids is None:
+                    continue
+                cached_all_token_ids[cached_req_id] = list(live_all_token_ids)
+            if cached_all_token_ids != getattr(cached_reqs, "all_token_ids", None):
+                cached_reqs.all_token_ids = cached_all_token_ids
+
             if self.chunk_transfer_adapter:
                 self.chunk_transfer_adapter.postprocess_scheduler_output(scheduler_output, self.requests)
             # Add information about requests needing KV cache transfer
@@ -315,6 +353,27 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         outputs: dict[int, list[EngineCoreOutput]] = defaultdict(list)
         spec_decoding_stats: SpecDecodingStats | None = None
 
+        # Cache this step's per-request state before handling a possible
+        # kv_extracted acknowledgement below. An extraction acknowledgement can
+        # arrive on a no-forward step, so include its request IDs as well as
+        # requests with scheduled tokens.
+        kv_extracted_ids = list(getattr(model_runner_output, "kv_extracted_req_ids", None) or [])
+        if mm_outputs is not None and self.kv_transfer_criteria:
+            state_req_ids = set(num_scheduled_tokens) | set(kv_extracted_ids)
+            for req_id in state_req_ids:
+                req_index = model_runner_output.req_id_to_index.get(req_id)
+                if req_index is None or req_index >= len(mm_outputs):
+                    continue
+                mm_output = mm_outputs[req_index]
+                if isinstance(mm_output, dict) and mm_output:
+                    self._kv_ready_multimodal_output_by_req[req_id] = mm_output
+                    if req_id in kv_extracted_ids:
+                        logger.info(
+                            "[PD_TRACE] qwen3_tts_kv_ack_state_cached req=%s keys=%s",
+                            req_id,
+                            sorted(mm_output),
+                        )
+
         failed_kv_load_req_ids = None
         if kv_connector_output and kv_connector_output.invalid_block_ids:
             # These blocks contain externally computed tokens that failed to
@@ -328,17 +387,23 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # Pre-process KV extraction acks so that the per-request loop below
         # can see up-to-date active_kv_transfers state and emit kv_ready
         # signals while requests are still alive (before any deferred stop).
-        kv_extracted_ids = getattr(model_runner_output, "kv_extracted_req_ids", None)
         if kv_extracted_ids:
             for req_id in kv_extracted_ids:
                 try:
                     self.active_kv_transfers.discard(req_id)
                     req = self.requests.get(req_id)
                     if req is not None and not req.is_finished():
+                        pd_state = self._kv_ready_multimodal_output_by_req.pop(req_id, None)
+                        logger.info(
+                            "[PD_TRACE] qwen3_tts_kv_ready_emit req=%s has_state=%s",
+                            req_id,
+                            bool(pd_state),
+                        )
                         outputs[req.client_index].append(
                             OmniEngineCoreOutput(
                                 request_id=req_id,
                                 new_token_ids=[],
+                                multimodal_output=pd_state,
                                 kv_transfer_params={"kv_ready": True},
                             )
                         )
@@ -413,10 +478,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 request.status = RequestStatus.FINISHED_STOPPED
                 stopped = True
 
-            # If criteria returns True, it means we must STOP the request.
-            # If criteria returns False, it might have triggered a background
-            # transfer (e.g. prefill finished / special token) but continues decoding.
-            if not stopped and self._process_kv_transfer_trigger(request, new_token_ids):
+            # Evaluate transfer even if a model stop token/length limit ended
+            # this step: prefill completion can coincide with that terminal
+            # token, and its KV still must be handed to decode.
+            if self._process_kv_transfer_trigger(request, new_token_ids):
                 stopped = True
 
             if new_token_ids and self.structured_output_manager.should_advance(request):
@@ -474,6 +539,22 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
+            if req_id in self._pd_prefill_submit_ready_requests:
+                submit_params = {
+                    "pd_submit_ready": True,
+                    "transfer_id": f"xfer-{req_id}",
+                    "remote_request_id": req_id,
+                }
+                if kv_transfer_params is None:
+                    kv_transfer_params = submit_params
+                else:
+                    kv_transfer_params = {**kv_transfer_params, **submit_params}
+                self._pd_prefill_submit_ready_requests.remove(req_id)
+                logger.info(
+                    "[PD_TRACE] qwen3_tts_prefill_submit_ready req=%s has_state=%s",
+                    req_id,
+                    bool(mm_output),
+                )
             if new_token_ids or mm_output is not None or pooler_output is not None or kv_transfer_params or stopped:
                 # Add EngineCoreOutput for this Request.
                 outputs[request.client_index].append(
@@ -537,6 +618,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # [Omni] Cleanup state for finished requests
         for req in stopped_running_reqs:
             if req.request_id not in self.waiting_for_transfer_free:
+                self._kv_ready_multimodal_output_by_req.pop(req.request_id, None)
+                self._pd_prefill_submit_ready_requests.discard(req.request_id)
                 if req.request_id in self.transfer_triggered_requests:
                     self.transfer_triggered_requests.remove(req.request_id)
                 if req.request_id in self.active_kv_transfers:
@@ -546,6 +629,8 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         # Same for preempted
         for req in stopped_preempted_reqs:
             if req.request_id not in self.waiting_for_transfer_free:
+                self._kv_ready_multimodal_output_by_req.pop(req.request_id, None)
+                self._pd_prefill_submit_ready_requests.discard(req.request_id)
                 if req.request_id in self.transfer_triggered_requests:
                     self.transfer_triggered_requests.remove(req.request_id)
                 if req.request_id in self.active_kv_transfers:
@@ -767,11 +852,12 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
                 is_active = request_id in self.active_kv_transfers
 
                 if already_triggered:
-                    if is_active:
-                        # It triggered but hasn't finished yet. We MUST wait.
-                        logger.debug(f"[Omni] Request {request_id} finished but transfer is still ACTIVE. Waiting.")
+                    if is_active or request_id in self.requests_needing_kv_transfer:
+                        # The snapshot has either been sent to the runner or is
+                        # queued for its next no-forward transfer step. Retain
+                        # blocks and request metadata until the extraction ACK.
+                        logger.debug(f"[Omni] Request {request_id} finished with KV transfer pending. Waiting.")
                         self.waiting_for_transfer_free.add(request_id)
-                        kv_xfer_params = None
                         return kv_xfer_params
                     elif request_id in self.waiting_for_transfer_free:
                         # Blocks held until KV extraction completes in a future step.
@@ -873,6 +959,10 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
 
     def _should_transfer_kv_for_request(self, req_id: str) -> bool:
         """Determine if a request should trigger KV cache transfer."""
+        if self._uses_native_pd_kv_transfer():
+            request = self.requests.get(req_id)
+            return request is not None and not self._request_omits_kv_transfer_to_next_stage(request)
+
         need_send = False
         # Try to read from vLLM Config (where YAML config is typically loaded)
         # Check for omni_kv_config attribute

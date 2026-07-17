@@ -12,6 +12,7 @@ handled by :class:`MembershipController`, which is injected optionally.
 from __future__ import annotations
 
 import asyncio
+import os
 import time as _time
 from dataclasses import dataclass, field
 from typing import Any
@@ -45,6 +46,7 @@ from vllm_omni.engine.messages import (
     UnregisterRemoteReplicaMessage,
 )
 from vllm_omni.engine.orchestrator_monitor import create_orch_monitor, replica_key
+from vllm_omni.data_entry_keys import unflatten_payload
 from vllm_omni.engine.serialization import serialize_additional_information
 from vllm_omni.engine.stage_pool import StagePool
 from vllm_omni.metrics.prometheus import OmniRequestCounter
@@ -162,6 +164,110 @@ def build_engine_core_request_from_tokens(
     )
 
 
+def _pd_scalar(value: Any) -> Any:
+    if isinstance(value, torch.Tensor) and value.numel() == 1:
+        return value.item()
+    return value
+
+
+def _extract_qwen3_tts_pd_decode_state(
+    multimodal_output: Any,
+    *,
+    resume_token_id: int,
+) -> dict[str, Any] | None:
+    """Extract Qwen3-TTS non-KV state for a decode continuation."""
+    if not isinstance(multimodal_output, dict):
+        return None
+    payload = unflatten_payload(multimodal_output)
+    hidden_states = payload.get("hidden_states")
+    meta = payload.get("meta")
+    if not isinstance(hidden_states, dict) or not isinstance(meta, dict):
+        return None
+
+    last = hidden_states.get("last")
+    trailing_text = hidden_states.get("trailing_text")
+    if not isinstance(last, torch.Tensor) or not isinstance(trailing_text, torch.Tensor):
+        return None
+
+    state: dict[str, Any] = {
+        "hidden_states": {"last": last, "trailing_text": trailing_text},
+        "meta": {
+            "talker_text_offset": int(_pd_scalar(meta.get("talker_text_offset", 0)) or 0),
+            "codec_streaming": bool(_pd_scalar(meta.get("codec_streaming", False))),
+        },
+    }
+    codes = payload.get("codes")
+    if isinstance(codes, dict) and isinstance(codes.get("ref"), torch.Tensor):
+        state["codes"] = {"ref": codes["ref"]}
+    if meta.get("ref_code_len") is not None:
+        state["meta"]["ref_code_len"] = int(_pd_scalar(meta["ref_code_len"]))
+
+    pd_sampler = payload.get("pd_sampler")
+    main_generator_state = pd_sampler.get("main_generator_state") if isinstance(pd_sampler, dict) else None
+    main_sampler_seed = _pd_scalar(pd_sampler.get("seed")) if isinstance(pd_sampler, dict) else None
+    if not isinstance(main_generator_state, torch.Tensor) or main_generator_state.dtype != torch.uint8:
+        raise RuntimeError("Qwen3-TTS PD prefill state is missing main sampler RNG state")
+    try:
+        main_sampler_seed = int(main_sampler_seed)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("Qwen3-TTS PD prefill state has invalid main sampler seed") from exc
+    state["pd_sampler"] = {
+        "main_generator_state": main_generator_state,
+        "seed": main_sampler_seed,
+    }
+    # This is intentionally outside additional_information: it is a vLLM
+    # sequence token, not model-intermediate state. The D request must compute
+    # it as its first uncomputed token after restoring P's prompt KV.
+    state["_pd_resume_token_id"] = int(resume_token_id)
+    return state
+
+
+def _with_qwen3_tts_pd_decode_state(prompt: dict[str, Any], state: dict[str, Any]) -> dict[str, Any]:
+    """Merge P-worker state and its sampled codec token into a D request."""
+    resume_token_id = state.get("_pd_resume_token_id")
+    if not isinstance(resume_token_id, int):
+        raise RuntimeError("Qwen3-TTS PD decode state is missing the prefill resume token")
+
+    merged_prompt = dict(prompt)
+    prompt_token_ids = merged_prompt.get("prompt_token_ids")
+    if not isinstance(prompt_token_ids, (list, tuple)):
+        raise TypeError("Qwen3-TTS PD decode requires prompt_token_ids")
+    # Keep D's sequence length equal to P's transferred KV prefix. Mooncake
+    # requires matching block counts and the first local decode position is
+    # filled with `resume_token_id` by GPUModelRunner after the prefix loads.
+    merged_prompt["prompt_token_ids"] = list(prompt_token_ids)
+
+    additional_information = merged_prompt.get("additional_information")
+    if additional_information is None:
+        additional_information = {}
+    elif not isinstance(additional_information, dict):
+        raise TypeError("Qwen3-TTS PD decode requires dictionary additional_information")
+    else:
+        additional_information = dict(additional_information)
+
+    for category, values in state.items():
+        if not isinstance(values, dict):
+            continue
+        existing = additional_information.get(category)
+        if existing is None:
+            target: dict[str, Any] = {}
+        elif isinstance(existing, dict):
+            target = dict(existing)
+        else:
+            raise TypeError(f"Qwen3-TTS PD decode additional_information.{category} must be a dictionary")
+        target.update(values)
+        additional_information[category] = target
+    # D receives P's KV only through the original prompt. Its runner injects
+    # this sampled codec token into the first local decode position after the
+    # remote prefix has loaded.
+    meta = additional_information.setdefault("meta", {})
+    if not isinstance(meta, dict):
+        raise TypeError("Qwen3-TTS PD decode additional_information.meta must be a dictionary")
+    meta["pd_resume_token_id"] = resume_token_id
+    merged_prompt["additional_information"] = additional_information
+    return merged_prompt
+
+
 @dataclass
 class OrchestratorRequestState:
     """Per-request bookkeeping inside the Orchestrator."""
@@ -229,6 +335,7 @@ class Orchestrator:
         self.rpc_async_queue = rpc_async_queue
 
         self.async_chunk = bool(async_chunk)
+        self._pd_trace_enabled = os.getenv("VLLM_OMNI_PD_TRACE", "0").strip().lower() in {"1", "true", "yes", "on"}
         self.num_stages = len(stage_pools)
         self.stage_pools: list[StagePool] = stage_pools
         self._orch_monitor = create_orch_monitor(
@@ -238,16 +345,39 @@ class Orchestrator:
         for stage_id, pool in enumerate(self.stage_pools):
             for replica_id in pool.live_replica_ids():
                 self._orch_monitor.register_replica(stage_id, replica_id)
+        self._downstream_stage_ids: dict[int, list[int]] = self._build_downstream_stage_ids(stage_pools)
 
         # PD disaggregation state
         self._pd_pair: tuple[int, int] | None = None
+        self._pd_prefill_ids: list[int] = []
+        self._pd_decode_ids: list[int] = []
+        self._pd_decode_to_prefill: dict[int, list[int]] = {}
         self._pd_bootstrap_addr: str | None = None
+        self._pd_bootstrap_addr_by_prefill: dict[int, str] = {}
         self._pd_prefill_engine_id: str | None = None
+        self._pd_prefill_engine_id_by_prefill: dict[int, str] = {}
+        self._pd_decode_pick_strategy: str = "round_robin"
+        self._pd_decode_round_robin_idx: int = 0
+        self._pd_decode_inflight: dict[int, int] = {}
+        self._pd_request_to_decode: dict[str, int] = {}
         self._pd_kv_params: dict[str, Any] = {}
         if pd_config is not None:
             self._pd_pair = pd_config.get("pd_pair")
+            self._pd_prefill_ids = list(
+                pd_config.get("prefill_ids") or ([] if self._pd_pair is None else [self._pd_pair[0]])
+            )
+            self._pd_decode_ids = list(
+                pd_config.get("decode_ids") or ([] if self._pd_pair is None else [self._pd_pair[1]])
+            )
+            self._pd_decode_to_prefill = {
+                int(k): list(v) for k, v in dict(pd_config.get("decode_to_prefill") or {}).items()
+            }
             self._pd_bootstrap_addr = pd_config.get("bootstrap_addr")
+            self._pd_bootstrap_addr_by_prefill = dict(pd_config.get("bootstrap_addr_by_prefill") or {})
             self._pd_prefill_engine_id = pd_config.get("prefill_engine_id")
+            self._pd_prefill_engine_id_by_prefill = dict(pd_config.get("prefill_engine_id_by_prefill") or {})
+            self._pd_decode_pick_strategy = str(pd_config.get("decode_pick_strategy") or "round_robin").lower()
+            self._pd_decode_inflight = {d_id: 0 for d_id in self._pd_decode_ids}
         self.request_states: dict[str, OrchestratorRequestState] = {}
         self._init_metrics_state(stage_pools, running_counter, transfer_emitter, log_stats=log_stats)
 
@@ -261,6 +391,39 @@ class Orchestrator:
 
         # Distributed membership (optional, injected by DistStageRuntime)
         self._membership = membership_controller
+
+    @staticmethod
+    def _build_downstream_stage_ids(stage_pools: list[StagePool]) -> dict[int, list[int]]:
+        """Build src-stage -> downstream-stage mapping from stage metadata.
+
+        Legacy linear pipelines omit ``engine_input_source`` on some stages, so
+        callers still fall back to ``stage_id + 1`` when no explicit mapping is
+        present. Non-linear fan-in/fan-out pipelines (for example 1P3D where
+        stage-1/2/3 all feed stage-4) must use this mapping instead of numeric
+        adjacency.
+        """
+        downstream: dict[int, list[int]] = {}
+        for dst_id, pool in enumerate(stage_pools):
+            sources = list(getattr(pool.stage_client, "engine_input_source", None) or [])
+            for src_id in sources:
+                if not isinstance(src_id, int):
+                    try:
+                        src_id = int(src_id)
+                    except (TypeError, ValueError):
+                        continue
+                downstream.setdefault(src_id, []).append(dst_id)
+        return downstream
+
+    def _resolve_next_stage_id(self, src_stage_id: int) -> int:
+        candidates = self._downstream_stage_ids.get(src_stage_id) or []
+        if len(candidates) == 1:
+            return candidates[0]
+        if len(candidates) > 1:
+            non_pd_decode = [stage_id for stage_id in candidates if not self._is_pd_decode_stage(stage_id)]
+            if len(non_pd_decode) == 1:
+                return non_pd_decode[0]
+            raise RuntimeError(f"[Orchestrator] Ambiguous downstream stages for stage-{src_stage_id}: {candidates}")
+        return src_stage_id + 1
 
     def _init_metrics_state(
         self,
@@ -434,7 +597,12 @@ class Orchestrator:
 
     async def _handle_add_request(self, msg: StageSubmissionMessage) -> None:
         """Handle an add_request message from the main thread."""
-        stage_id = 0
+        # [yurain] M-P-N-D PD: route to the caller-picked prefill stage
+        bound_p = getattr(msg, "bound_prefill_stage_id", None)
+        if bound_p is not None and 0 <= bound_p < len(self.stage_pools):
+            stage_id = bound_p
+        else:
+            stage_id = 0
         request_id = msg.request_id
         prompt = msg.prompt
         original_prompt = msg.original_prompt
@@ -483,7 +651,8 @@ class Orchestrator:
             prompt_text=msg.output_prompt_text,
         )
 
-        if self.async_chunk and stage_id == 0 and final_stage_id > 0:
+        # [yurain] async_chunk prewarm must fire on req's ENTRY stage
+        if self.async_chunk and (stage_id == 0 or self._is_pd_prefill_stage(stage_id)) and final_stage_id > 0:
             await self._prewarm_async_chunk_stages(request_id, prompt, req_state)
 
     async def _handle_streaming_update(self, msg: StageSubmissionMessage) -> None:
@@ -825,8 +994,68 @@ class Orchestrator:
         self._release_request_bindings(request_ids)
         for request_id in request_ids:
             self._pd_kv_params.pop(request_id, None)
+            self._release_pd_decode_for_request(request_id)
             if self.request_states.pop(request_id, None) is not None and self._running_counter is not None:
                 self._running_counter.decrement()
+
+    def _is_pd_prefill_stage(self, stage_id: int) -> bool:
+        return stage_id in self._pd_prefill_ids
+
+    def _is_pd_decode_stage(self, stage_id: int) -> bool:
+        return stage_id in self._pd_decode_ids
+
+    def _pd_decode_already_submitted(self, req_state: OrchestratorRequestState) -> bool:
+        return any(d_id in req_state.stage_submit_ts for d_id in self._pd_decode_ids)
+
+    def _peek_pd_decode_for_request(self, req_id: str) -> int | None:
+        return self._pd_request_to_decode.get(req_id)
+
+    def _release_pd_decode_for_request(self, req_id: str) -> int | None:
+        stage_id = self._pd_request_to_decode.pop(req_id, None)
+        if stage_id is None:
+            return None
+        cur = self._pd_decode_inflight.get(stage_id, 0)
+        self._pd_decode_inflight[stage_id] = max(0, cur - 1)
+        if self._pd_trace_enabled:
+            logger.info(
+                "[PD_TRACE] decode_release req=%s stage=%d inflight=%s",
+                req_id,
+                stage_id,
+                self._pd_decode_inflight,
+            )
+        return stage_id
+
+    def _pick_pd_decode_stage(self, req_id: str, bound_prefill_id: int | None) -> int:
+        if not self._pd_decode_ids:
+            raise RuntimeError("[Orchestrator][PD] No decode stage is configured")
+        existing = self._peek_pd_decode_for_request(req_id)
+        if existing is not None:
+            return existing
+
+        candidates = list(self._pd_decode_ids)
+        if bound_prefill_id is not None:
+            filtered = [d_id for d_id in candidates if bound_prefill_id in self._pd_decode_to_prefill.get(d_id, [])]
+            if filtered:
+                candidates = filtered
+            else:
+                logger.warning(
+                    "[Orchestrator][PD] No decode stage references bound prefill stage-%s; using all decode stages %s",
+                    bound_prefill_id,
+                    candidates,
+                )
+
+        if len(candidates) == 1:
+            chosen = candidates[0]
+        elif self._pd_decode_pick_strategy == "least_inflight":
+            chosen = min(candidates, key=lambda d_id: (self._pd_decode_inflight.get(d_id, 0), d_id))
+        else:
+            idx = self._pd_decode_round_robin_idx % len(candidates)
+            chosen = candidates[idx]
+            self._pd_decode_round_robin_idx = (self._pd_decode_round_robin_idx + 1) % max(1, len(self._pd_decode_ids))
+
+        self._pd_request_to_decode[req_id] = chosen
+        self._pd_decode_inflight[chosen] = self._pd_decode_inflight.get(chosen, 0) + 1
+        return chosen
 
     async def _apply_raw_terminal_stage_finish(
         self,
@@ -922,17 +1151,23 @@ class Orchestrator:
                 )
             )
 
-        if self._pd_pair is not None and finished and stage_id == self._pd_pair[0]:
+        if self._is_pd_prefill_stage(stage_id) and finished:
             kv_params = getattr(output, "kv_transfer_params", None)
             if kv_params is not None:
                 self._pd_kv_params[req_id] = kv_params if isinstance(kv_params, dict) else dict(kv_params)
             req_state.pd_prefill_multimodal_output = getattr(output, "multimodal_output", None)
 
+        pd_ready_to_forward = self._is_pd_prefill_stage(stage_id)
+        next_already_submitted = (
+            self._pd_decode_already_submitted(req_state)
+            if pd_ready_to_forward
+            else self._next_stage_already_submitted(stage_id, req_state)
+        )
         if (
             (finished or (req_state.streaming.enabled and req_state.streaming.segment_finished))
             and stage_id < req_state.final_stage_id
             and not self.async_chunk
-            and (not self._next_stage_already_submitted(stage_id, req_state) or req_state.streaming.enabled)
+            and (not next_already_submitted or req_state.streaming.enabled)
         ):
             if (
                 finished
@@ -966,7 +1201,19 @@ class Orchestrator:
             await self._cleanup_request_ids([req_id, *self._cfg_tracker.cleanup_parent(req_id)])
 
     def _next_stage_already_submitted(self, stage_id: int, req_state: OrchestratorRequestState) -> bool:
-        return (stage_id + 1) in req_state.stage_submit_ts
+        return self._resolve_next_stage_id(stage_id) in req_state.stage_submit_ts
+
+    @staticmethod
+    def _with_omni_source_stage(prompt: dict[str, Any], src_stage_id: int) -> dict[str, Any]:
+        enriched = dict(prompt)
+        additional_info = enriched.get("additional_information")
+        if isinstance(additional_info, dict):
+            additional_info = dict(additional_info)
+        else:
+            additional_info = {}
+        additional_info["omni_source_stage_id"] = [str(src_stage_id)]
+        enriched["additional_information"] = additional_info
+        return enriched
 
     def _get_stage_input_processor(self, stage_id: int) -> Any:
         processor = self._stage_input_processors.get(stage_id)
@@ -1054,7 +1301,7 @@ class Orchestrator:
             return
 
         stage_id = deferred["stage_id"]
-        if (stage_id + 1) in parent_state.stage_submit_ts:
+        if self._next_stage_already_submitted(stage_id, parent_state):
             return
 
         await self._forward_to_next_stage(
@@ -1069,17 +1316,28 @@ class Orchestrator:
         stage_id: int,
         raw_outputs: EngineCoreOutputs,
     ) -> None:
-        """Forward split requests once stage-0 KV is ready."""
-        if self.async_chunk:
+        """Forward split requests once prefill-stage KV is ready."""
+        if self.async_chunk and not self._is_pd_prefill_stage(stage_id):
             return
 
         for raw_output in raw_outputs.outputs:
             kv_params = getattr(raw_output, "kv_transfer_params", None)
-            if not (isinstance(kv_params, dict) and kv_params.get("kv_ready")):
+            if not isinstance(kv_params, dict):
                 continue
 
             req_id = raw_output.request_id
             req_state = self.request_states.get(req_id)
+            is_pd_prefill = self._is_pd_prefill_stage(stage_id)
+            pd_submit_ready = is_pd_prefill and bool(kv_params.get("pd_submit_ready"))
+            kv_extraction_ack = bool(kv_params.get("kv_ready"))
+            if not pd_submit_ready and not kv_extraction_ack:
+                continue
+            # The extraction ACK arrives only after D has pulled KV. It is a
+            # producer-release event, not the signal to submit D; waiting for
+            # it here would form a P/D pull deadlock.
+            if is_pd_prefill and not pd_submit_ready:
+                logger.info("[PD_TRACE] qwen3_tts_kv_extraction_ack req=%s", req_id)
+                continue
             if req_state is None:
                 continue
             if self._cfg_tracker.is_companion(req_id):
@@ -1087,21 +1345,73 @@ class Orchestrator:
                 continue
             if stage_id >= req_state.final_stage_id:
                 continue
-            if (stage_id + 1) in req_state.stage_submit_ts:
+            if self._is_pd_prefill_stage(stage_id):
+                if self._pd_decode_already_submitted(req_state):
+                    continue
+            elif self._next_stage_already_submitted(stage_id, req_state):
                 continue
+
+            if self._is_pd_prefill_stage(stage_id):
+                # Keep producer metadata (notably remote_request_id) if an
+                # earlier output recorded it, then add this submit-ready event.
+                previous_kv_params = self._pd_kv_params.get(req_id, {})
+                previous_kv_params = (
+                    dict(previous_kv_params)
+                    if isinstance(previous_kv_params, dict)
+                    else dict(previous_kv_params)
+                )
+                self._pd_kv_params[req_id] = {**previous_kv_params, **kv_params}
+                resume_token_ids = list(getattr(raw_output, "new_token_ids", None) or [])
+                if len(resume_token_ids) != 1:
+                    raise RuntimeError(
+                        "[Orchestrator][PD] Qwen3-TTS prefill must hand off exactly one sampled codec token "
+                        f"for req={req_id}; got {resume_token_ids}"
+                    )
+                pd_decode_state = _extract_qwen3_tts_pd_decode_state(
+                    getattr(raw_output, "multimodal_output", None),
+                    resume_token_id=int(resume_token_ids[0]),
+                )
+                if pd_decode_state is None:
+                    raw_pd_state = getattr(raw_output, "multimodal_output", None)
+                    raw_pd_state_keys = sorted(raw_pd_state) if isinstance(raw_pd_state, dict) else []
+                    raise RuntimeError(
+                        f"[Orchestrator][PD] Missing Qwen3-TTS decode state for req={req_id}; "
+                        f"raw_state_keys={raw_pd_state_keys}"
+                    )
+                req_state.pd_prefill_multimodal_output = pd_decode_state
+                if self._pd_trace_enabled:
+                    prefill_submitted_at = req_state.stage_submit_ts.get(stage_id, req_state.request_timestamp)
+                    logger.info(
+                        "[PD_TRACE] prefill_submit_ready req=%s stage=%d residence_ms=%.3f remote_request_id=%s "
+                        "resume_token_id=%d state_keys=%s",
+                        req_id,
+                        stage_id,
+                        (_time.time() - prefill_submitted_at) * 1000.0,
+                        bool(self._pd_kv_params[req_id].get("remote_request_id")),
+                        int(pd_decode_state["_pd_resume_token_id"]),
+                        sorted(pd_decode_state),
+                    )
 
             if self._cfg_tracker.has_companions(req_id) and not self._cfg_tracker.all_companions_done(req_id):
                 self._cfg_tracker.defer_parent(req_id, raw_output, stage_id)
             else:
                 await self._forward_to_next_stage(req_id, stage_id, raw_output, req_state)
 
-    def _build_pd_decode_params(self, req_id: str, sp: Any) -> Any:
+    def _build_pd_decode_params(
+        self,
+        req_id: str,
+        sp: Any,
+        prefill_stage_id: int | None = None,
+        main_sampler_seed: int | None = None,
+    ) -> Any:
         """Build decode-side sampling params with KV transfer params for PD routing.
 
         Clones the sampling params and injects kv_transfer_params that tell the
         decode engine where to pull the KV cache from (prefill engine's bootstrap addr).
         """
         sp = sp.clone()
+        if main_sampler_seed is not None:
+            sp.seed = int(main_sampler_seed)
         if sp.extra_args is None:
             sp.extra_args = {}
 
@@ -1116,14 +1426,31 @@ class Orchestrator:
             "transfer_id": f"xfer-{req_id}",
         }
 
-        if self._pd_bootstrap_addr:
-            decode_kv_params["remote_bootstrap_addr"] = self._pd_bootstrap_addr
+        bootstrap_addr = None
+        if prefill_stage_id is not None:
+            bootstrap_addr = self._pd_bootstrap_addr_by_prefill.get(prefill_stage_id)
+        if bootstrap_addr is None:
+            bootstrap_addr = self._pd_bootstrap_addr
+        if bootstrap_addr:
+            decode_kv_params["remote_bootstrap_addr"] = bootstrap_addr
 
-        if self._pd_prefill_engine_id:
-            decode_kv_params["remote_engine_id"] = self._pd_prefill_engine_id
+        prefill_engine_id = None
+        if prefill_stage_id is not None:
+            prefill_engine_id = self._pd_prefill_engine_id_by_prefill.get(prefill_stage_id)
+        if prefill_engine_id is None:
+            prefill_engine_id = self._pd_prefill_engine_id
+        if prefill_engine_id:
+            decode_kv_params["remote_engine_id"] = prefill_engine_id
 
-        # Overlay params from prefill side (includes remote_request_id set by monkey patch).
-        decode_kv_params.update(kv_prefill_params)
+        # Overlay transport metadata from prefill. Lifecycle events are
+        # orchestrator-local and must not leak into the consumer connector.
+        decode_kv_params.update(
+            {
+                key: value
+                for key, value in kv_prefill_params.items()
+                if key not in {"pd_submit_ready", "kv_ready"}
+            }
+        )
 
         # Ensure these flags are set correctly after any overlay.
         decode_kv_params["do_remote_prefill"] = True
@@ -1187,13 +1514,27 @@ class Orchestrator:
         is_final_update: bool = False,
     ) -> None:
         """Forward output from the current logical stage to the next one."""
-        next_logical = src_stage_id + 1
+        pd_prefill_forward = self._is_pd_prefill_stage(src_stage_id) and self._pd_decode_ids
+        if pd_prefill_forward:
+            next_logical = self._pick_pd_decode_stage(req_id, src_stage_id)
+            if next_logical in req_state.final_output_stage_ids:
+                other_decode_finals = req_state.final_output_stage_ids.intersection(self._pd_decode_ids) - {
+                    next_logical
+                }
+                if other_decode_finals:
+                    req_state.final_output_stage_ids.difference_update(other_decode_finals)
+        else:
+            next_logical = self._resolve_next_stage_id(src_stage_id)
         next_pool = self.stage_pools[next_logical]
         next_client = next_pool.stage_client
         params = req_state.sampling_params_list[next_logical]
         source_outputs = [output]
         next_stage_resumable = is_streaming_session and not is_final_update
-        already_submitted = self._next_stage_already_submitted(src_stage_id, req_state)
+        already_submitted = (
+            next_logical in req_state.stage_submit_ts
+            if pd_prefill_forward
+            else self._next_stage_already_submitted(src_stage_id, req_state)
+        )
         requires_multimodal_data = getattr(next_client, "requires_multimodal_data", False)
         _t_submit_start = _time.perf_counter()
 
@@ -1320,40 +1661,58 @@ class Orchestrator:
             return
 
         # PD disaggregation: prefill → decode routing uses original prompt + KV transfer params
-        if self._pd_pair is not None and (src_stage_id, next_logical) == self._pd_pair:
-            params = self._build_pd_decode_params(req_id, params)
+        if pd_prefill_forward:
+            pd_decode_state = req_state.pd_prefill_multimodal_output
+            if not isinstance(pd_decode_state, dict):
+                raise RuntimeError(f"[Orchestrator][PD] Missing Qwen3-TTS state before decode submit for req={req_id}")
+            pd_sampler = pd_decode_state.get("pd_sampler")
+            sampler_seed = pd_sampler.get("seed") if isinstance(pd_sampler, dict) else None
+            if not isinstance(sampler_seed, int):
+                raise RuntimeError(f"[Orchestrator][PD] Missing Qwen3-TTS main sampler seed for req={req_id}")
+            params = self._build_pd_decode_params(
+                req_id,
+                params,
+                prefill_stage_id=src_stage_id,
+                main_sampler_seed=sampler_seed,
+            )
 
             # Use the original user prompt for the decode stage (not processed embeddings)
             original_prompt = req_state.prompt
             raw_decode_inputs = [original_prompt] if not isinstance(original_prompt, list) else original_prompt
 
-            decode_inputs: list[dict[str, Any]] = []
-            for decode_input in raw_decode_inputs:
-                if isinstance(decode_input, dict):
-                    decode_inputs.append(decode_input)
-                    continue
+            if len(raw_decode_inputs) != 1:
+                raise ValueError(
+                    "[Orchestrator][PD] Qwen3-TTS PD requires exactly one decode input per request; "
+                    f"got {len(raw_decode_inputs)} for req={req_id}"
+                )
+            decode_input = raw_decode_inputs[0]
+            if isinstance(decode_input, dict):
+                decode_prompt = _with_qwen3_tts_pd_decode_state(decode_input, pd_decode_state)
+            else:
                 prompt_token_ids = getattr(decode_input, "prompt_token_ids", None)
                 if prompt_token_ids is None:
                     raise TypeError(
                         "[Orchestrator][PD] decode input must be dict or have prompt_token_ids, "
                         f"got {type(decode_input).__name__} for req={req_id}"
                     )
-                decode_inputs.append({"prompt_token_ids": list(prompt_token_ids)})
-
-            for decode_input in decode_inputs:
-                request = build_engine_core_request_from_tokens(
-                    request_id=req_id,
-                    prompt=decode_input,
-                    params=params,
-                    model_config=next_pool.stage_vllm_config.model_config,
-                    mm_features=req_state.mm_features,
-                    resumable=next_stage_resumable,
+                decode_prompt = _with_qwen3_tts_pd_decode_state(
+                    {"prompt_token_ids": list(prompt_token_ids)},
+                    pd_decode_state,
                 )
-                request.external_req_id = request.request_id
-                if already_submitted:
-                    await next_pool.submit_update(req_id, req_state, request)
-                else:
-                    await next_pool.submit_initial(req_id, req_state, request, prompt_text=None)
+
+            request = build_engine_core_request_from_tokens(
+                request_id=req_id,
+                prompt=decode_prompt,
+                params=params,
+                model_config=next_pool.stage_vllm_config.model_config,
+                mm_features=req_state.mm_features,
+                resumable=next_stage_resumable,
+            )
+            request.external_req_id = request.request_id
+            if already_submitted:
+                await next_pool.submit_update(req_id, req_state, request)
+            else:
+                await next_pool.submit_initial(req_id, req_state, request, prompt_text=None)
 
             req_state.stage_submit_ts[next_logical] = _time.time()
             _tx_ms = (_time.perf_counter() - _t_submit_start) * 1000.0
@@ -1365,6 +1724,25 @@ class Orchestrator:
                 request_id=req_id,
                 tx_ms=_tx_ms,
             )
+            if self._pd_trace_enabled:
+                logger.info(
+                    "[PD_TRACE] prefill_to_decode_submitted req=%s stage=%d->%d submit_ms=%.3f decode_inflight=%s",
+                    req_id,
+                    src_stage_id,
+                    next_logical,
+                    _tx_ms,
+                    self._pd_decode_inflight,
+                )
+            if self.async_chunk:
+                for downstream_stage_id in self._downstream_stage_ids.get(next_logical, []):
+                    if downstream_stage_id not in req_state.stage_submit_ts:
+                        await self._prewarm_async_chunk_stage(
+                            req_id,
+                            req_state.prompt,
+                            req_state,
+                            downstream_stage_id,
+                            source_stage_id=next_logical,
+                        )
             return
 
         if req_state.pd_prefill_multimodal_output is not None:
@@ -1436,6 +1814,8 @@ class Orchestrator:
             # (talker/code2wav/…) must not see them (avoids encoder-cache misses).
             model_stage = getattr(getattr(next_pool.stage_vllm_config, "model_config", None), "model_stage", None)
             mm_features = req_state.mm_features if model_stage == "thinker" else None
+            if isinstance(next_input, dict):
+                next_input = self._with_omni_source_stage(next_input, src_stage_id)
             request = self._build_next_stage_request(
                 req_id,
                 next_logical,
@@ -1471,81 +1851,123 @@ class Orchestrator:
         if req_state.final_stage_id <= 0:
             return
 
-        prompt_token_ids = getattr(stage0_request, "prompt_token_ids", None)
+        for next_stage_id in range(1, req_state.final_stage_id + 1):
+            if self._is_pd_decode_stage(next_stage_id):
+                continue
+            # [yurain] skip PD prefill siblings in async_chunk prewarm; KV always flows via Mooncake
+            if self._is_pd_prefill_stage(next_stage_id):
+                continue
+            input_sources = list(
+                getattr(
+                    self.stage_pools[next_stage_id].stage_client,
+                    "engine_input_source",
+                    None,
+                )
+                or []
+            )
+            if any(self._is_pd_decode_stage(src_id) for src_id in input_sources):
+                continue
+            await self._prewarm_async_chunk_stage(
+                request_id,
+                stage0_request,
+                req_state,
+                next_stage_id,
+                source_stage_id=next_stage_id - 1,
+            )
+
+    async def _prewarm_async_chunk_stage(
+        self,
+        request_id: str,
+        source_request: Any,
+        req_state: OrchestratorRequestState,
+        next_stage_id: int,
+        *,
+        source_stage_id: int,
+    ) -> None:
+        """Pre-submit one async-chunk receiver stage after its producer is known."""
+        prompt_token_ids = getattr(source_request, "prompt_token_ids", None)
+        if prompt_token_ids is None and isinstance(req_state.prompt, dict):
+            prompt_token_ids = req_state.prompt.get("prompt_token_ids")
         if prompt_token_ids is None:
             logger.warning(
-                "[Orchestrator] async_chunk prewarm skipped for req=%s: stage0 prompt_token_ids missing",
+                "[Orchestrator] async_chunk prewarm skipped for req=%s: stage%d prompt_token_ids missing",
                 request_id,
+                source_stage_id,
             )
             return
 
-        for next_stage_id in range(1, req_state.final_stage_id + 1):
-            next_pool = self.stage_pools[next_stage_id]
-            params = req_state.sampling_params_list[next_stage_id]
+        next_pool = self.stage_pools[next_stage_id]
+        params = req_state.sampling_params_list[next_stage_id]
 
-            req_state.stage_submit_ts[next_stage_id] = _time.time()
-            _t_submit_start = _time.perf_counter()
+        _t_submit_start = _time.perf_counter()
 
-            if next_pool.stage_type == "diffusion":
-                await next_pool.submit_initial(
-                    request_id,
-                    req_state,
-                    req_state.prompt,
-                    submit_kwargs={
-                        "kv_sender_info": self._build_kv_sender_info(
-                            list(getattr(next_pool.stage_client, "engine_input_source", None) or [next_stage_id - 1]),
-                            request_id=request_id,
-                        )
-                    },
-                )
-            else:
-                import copy
-
-                from vllm_omni.distributed.omni_connectors.adapter import compute_talker_prompt_ids_length
-
-                try:
-                    next_prompt_len = max(1, compute_talker_prompt_ids_length(prompt_token_ids))
-                except Exception:
-                    next_prompt_len = max(1, len(prompt_token_ids))
-
-                original_prompt = req_state.prompt
-                if isinstance(original_prompt, dict):
-                    base_input = copy.deepcopy(original_prompt)
-                else:
-                    base_input = {}
-
-                base_input["prompt_token_ids"] = [0] * next_prompt_len
-                base_input["multi_modal_data"] = None
-                base_input["mm_processor_kwargs"] = None
-                downstream_resumable = bool(getattr(stage0_request, "resumable", req_state.streaming.enabled))
-                request = build_engine_core_request_from_tokens(
-                    request_id=request_id,
-                    prompt=base_input,
-                    params=params,
-                    model_config=next_pool.stage_vllm_config.model_config,
-                    resumable=downstream_resumable,
-                )
-                request.external_req_id = request.request_id
-                await next_pool.submit_initial(
-                    request_id,
-                    req_state,
-                    request,
-                    prompt_text=None,
-                )
-
-            # async_chunk pre-submit fires per stage edge (N-1 -> N). Source
-            # replica is stage 0's bound replica (single-replica thinker in
-            # all current configs); fall back to 0 if unknown.
-            _tx_ms = (_time.perf_counter() - _t_submit_start) * 1000.0
-            src_replica = self.stage_pools[next_stage_id - 1].get_bound_replica_id(request_id)
-            self._emit_tx_edge(
-                from_stage=next_stage_id - 1,
-                from_replica=src_replica if src_replica is not None else 0,
-                to_stage=next_stage_id,
-                to_pool=next_pool,
-                request_id=request_id,
-                tx_ms=_tx_ms,
+        if next_pool.stage_type == "diffusion":
+            await next_pool.submit_initial(
+                request_id,
+                req_state,
+                req_state.prompt,
+                submit_kwargs={
+                    "kv_sender_info": self._build_kv_sender_info(
+                        list(getattr(next_pool.stage_client, "engine_input_source", None) or [source_stage_id]),
+                        request_id=request_id,
+                    )
+                },
             )
+        else:
+            import copy
+
+            from vllm_omni.distributed.omni_connectors.adapter import compute_talker_prompt_ids_length
+
+            try:
+                next_prompt_len = max(1, compute_talker_prompt_ids_length(prompt_token_ids))
+            except Exception:
+                next_prompt_len = max(1, len(prompt_token_ids))
+
+            original_prompt = req_state.prompt
+            if isinstance(original_prompt, dict):
+                base_input = copy.deepcopy(original_prompt)
+            else:
+                base_input = {}
+
+            base_input["prompt_token_ids"] = [0] * next_prompt_len
+            base_input["multi_modal_data"] = None
+            base_input["mm_processor_kwargs"] = None
+            base_input = self._with_omni_source_stage(base_input, source_stage_id)
+            downstream_resumable = bool(getattr(source_request, "resumable", req_state.streaming.enabled))
+            request = build_engine_core_request_from_tokens(
+                request_id=request_id,
+                prompt=base_input,
+                params=params,
+                model_config=next_pool.stage_vllm_config.model_config,
+                resumable=downstream_resumable,
+            )
+            request.external_req_id = request.request_id
+            await next_pool.submit_initial(
+                request_id,
+                req_state,
+                request,
+                prompt_text=None,
+            )
+
+        req_state.stage_submit_ts[next_stage_id] = _time.time()
+        _tx_ms = (_time.perf_counter() - _t_submit_start) * 1000.0
+        src_replica = self.stage_pools[source_stage_id].get_bound_replica_id(request_id)
+        logger.info(
+            "[Orchestrator] async_chunk prewarm req=%s stage-%d->stage-%d prompt_len=%d source_replica=%s",
+            request_id,
+            source_stage_id,
+            next_stage_id,
+            len(prompt_token_ids),
+            src_replica,
+        )
+        self._emit_tx_edge(
+            from_stage=source_stage_id,
+            from_replica=src_replica if src_replica is not None else 0,
+            to_stage=next_stage_id,
+            to_pool=next_pool,
+            request_id=request_id,
+            tx_ms=_tx_ms,
+        )
 
     def _build_kv_sender_info(
         self,
