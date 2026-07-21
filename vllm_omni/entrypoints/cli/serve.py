@@ -147,7 +147,7 @@ class OmniServeCommand(CLISubcommand):
                 raise ValueError(
                     "The following CLI args are not supported under --omni: "
                     f"{', '.join(offenders)}. Configure parallelism through the "
-                    "per-stage YAML (`--deploy-config` / `--stage-configs-path`) "
+                    "per-stage YAML (`--deploy-config`) "
                     "and replica count via the per-stage `num_replicas` config field "
                     "(single-runtime) or `--omni-dp-size-local` (headless / multi-runtime)."
                 )
@@ -240,13 +240,13 @@ class OmniServeCommand(CLISubcommand):
                 "flag, when set, overrides the YAML model field."
             ),
         )
-        # TODO(@lishunyang12): deprecate once all models migrate to --deploy-config
+        # Keep the old spelling as a CLI-boundary alias during deprecation.
         omni_config_group.add_argument(
             "--stage-configs-path",
             type=str,
             default=None,
-            help="[Deprecated — will be removed in a future release] Path to a legacy "
-            "stage configs YAML (stage_args format). Prefer --deploy-config for new-format deploy YAMLs.",
+            help="[Deprecated — will be removed in a future release] Alias for "
+            "--deploy-config. Legacy stage_args YAML files are no longer supported.",
         )
         omni_config_group.add_argument(
             "--deploy-config",
@@ -799,6 +799,19 @@ def run_headless(args: TrackingNamespace) -> None:
     # Filter down to a dict of things explicitly requested by the user
     args_dict = args.get_explicit_kwargs_dict()
 
+    deploy_config_path = args_dict.get("deploy_config")
+    if stage_configs_path is not None:
+        if deploy_config_path is not None:
+            raise ValueError("--stage-configs-path and --deploy-config are mutually exclusive")
+        logger.warning(
+            "--stage-configs-path is deprecated and now aliases --deploy-config; "
+            "legacy stage_args YAML files are no longer supported."
+        )
+        deploy_config_path = stage_configs_path
+    # This compatibility alias belongs to the CLI boundary and must not leak
+    # into registry/deploy merging as a per-stage engine argument.
+    args_dict.pop("stage_configs_path", None)
+
     # ``--replica-id`` is deprecated and ignored — replica ids are
     # auto-assigned by ``OmniMasterServer`` so headless processes carry
     # no knowledge of their per-replica id at launch time. Warn (don't
@@ -815,10 +828,9 @@ def run_headless(args: TrackingNamespace) -> None:
     resolved = resolve_omni_config(
         OmniConfigResolveRequest(
             model=model,
-            legacy_stage_configs_path=stage_configs_path,
             trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
             cli_overrides=args_dict,
-            deploy_config_path=args_dict.get("deploy_config"),
+            deploy_config_path=deploy_config_path,
             stage_overrides=args_dict.get("stage_overrides"),
             strategy_config_path=args_dict.get("strategy_config"),
         )
