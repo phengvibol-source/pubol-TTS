@@ -10,11 +10,9 @@ model-related operations.
 
 from __future__ import annotations
 
-import copy
 import time
 from collections.abc import Iterable
 from contextlib import nullcontext
-from typing import Any
 
 import torch
 from torch.profiler import record_function
@@ -32,21 +30,16 @@ from vllm_omni.diffusion.compile import regionally_compile
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.forward_context import set_forward_context
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
-from vllm_omni.diffusion.models.interface import supports_step_execution
+from vllm_omni.diffusion.models.interface import StageBoundary, StagePayload, supports_step_execution
 from vllm_omni.diffusion.offloader import get_offload_backend
 from vllm_omni.diffusion.registry import _NO_CACHE_ACCELERATION
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.sched.interface import DiffusionSchedulerOutput
-from vllm_omni.diffusion.worker.input_batch import InputBatch, scatter_latents
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
 from vllm_omni.diffusion.worker.utils import (
     BatchRunnerOutput,
     DiffusionRequestState,
     RunnerOutput,
-    attach_stage_durations,
-    clear_pipeline_stage_durations,
-    consume_pipeline_stage_durations,
-    merge_stage_durations,
 )
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTransferManager
 from vllm_omni.platforms import current_omni_platform
@@ -220,7 +213,7 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
         if getattr(self.od_config, "step_execution", False) and not self.supports_step_mode():
             raise ValueError(
                 "step_execution=True requires a pipeline implementing "
-                "prepare_encode(), denoise_step(), step_scheduler(), and post_decode(); "
+                "DiffusionV2Atoms; "
                 f"{self.od_config.model_class_name} does not support that contract."
             )
         if self.od_config.streaming_output and not self.supports_step_mode():
@@ -331,6 +324,275 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
         )
         return peak_memory_mb
 
+    # ------------------------------------------------------------------
+    # Diffusion disaggregation: worker-to-worker payload transfer over the
+    # configured OmniConnector (e.g. NixlConnector/UCX) instead of inlining the
+    # tensors through the orchestrator ZMQ path.  The payload schema is
+    # declarative (``stage_payload_keys``), so this generalizes to any producer
+    # -> consumer edge: prompt embeddings for encode -> denoise, latents for
+    # denoise -> decode, etc.
+    # ------------------------------------------------------------------
+    _STAGE_PAYLOAD_HANDLE_KEY = "_stage_payload_transfer"
+    # Legacy handle key kept so encode -> denoise edges built before the generic
+    # rename keep working.
+    _LEGACY_ENCODE_HANDLE_KEY = "_encode_embed_transfer"
+    _TYPED_STAGE_PAYLOAD_KEY = "stage_payload"
+
+    def _stage_payload_connector(self):
+        """Return the lazily-initialized OmniConnector for the stage edge, or None.
+
+        The connector is configured on the stage's ``omni_kv_config`` from the
+        ``output_connectors``/``input_connectors`` edge; accessing the property
+        instantiates it on first use.  Any failure (e.g. NIXL not installed)
+        degrades to ``None`` so the caller falls back to the inline payload path.
+        """
+        mgr = getattr(self, "kv_transfer_manager", None)
+        if mgr is None:
+            return None
+        try:
+            return mgr.connector
+        except Exception:
+            logger.exception("[diffusion-disagg] failed to initialize stage connector")
+            return None
+
+    def _stage_payload_keys(self) -> tuple[str, ...]:
+        """Declared ``custom_output`` keys this stage hands off downstream."""
+        keys = getattr(self.od_config, "stage_payload_keys", ()) or ()
+        return tuple(keys)
+
+    @staticmethod
+    def _stage_payload_to_wire(payload: StagePayload) -> dict[str, object]:
+        return {
+            "request_id": payload.request_id,
+            "boundary": payload.boundary.value,
+            "payload_version": payload.payload_version,
+            "scalar_fields": payload.scalar_fields,
+            "tensor_fields": payload.tensor_fields,
+            "private_scalar_fields": payload.private_scalar_fields,
+            "private_tensor_fields": payload.private_tensor_fields,
+        }
+
+    @staticmethod
+    def _stage_payload_from_wire(data: object) -> StagePayload:
+        if not isinstance(data, dict):
+            raise TypeError(f"Stage payload wire data must be a dict, got {type(data).__name__}.")
+        try:
+            boundary = StageBoundary(data["boundary"])
+            return StagePayload(
+                request_id=str(data["request_id"]),
+                boundary=boundary,
+                scalar_fields=dict(data.get("scalar_fields", {})),
+                tensor_fields=dict(data.get("tensor_fields", {})),
+                private_scalar_fields=dict(data.get("private_scalar_fields", {})),
+                private_tensor_fields=dict(data.get("private_tensor_fields", {})),
+                payload_version=int(data.get("payload_version", 1)),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Invalid StagePayload wire data.") from exc
+
+    def _send_typed_stage_payload(self, payload: StagePayload) -> dict[str, object]:
+        wire_payload = self._stage_payload_to_wire(payload)
+        custom_output: dict[str, object] = {}
+        connector = self._stage_payload_connector()
+        if connector is None:
+            custom_output[self._TYPED_STAGE_PAYLOAD_KEY] = wire_payload
+            return custom_output
+
+        mgr = self.kv_transfer_manager
+        from_stage = str(getattr(mgr.config, "from_stage", None) or "0")
+        to_stage = str(getattr(mgr.config, "to_stage", None) or "1")
+        key = f"{payload.request_id}:{payload.boundary.value}"
+        tensor_names = list(payload.tensor_fields)
+        private_tensor_names = list(payload.private_tensor_fields)
+        tensors = [payload.tensor_fields[name] for name in tensor_names]
+        tensors.extend(payload.private_tensor_fields[name] for name in private_tensor_names)
+        if not tensors:
+            custom_output[self._TYPED_STAGE_PAYLOAD_KEY] = wire_payload
+            return custom_output
+        try:
+            success, size, metadata = connector.put(from_stage, to_stage, key, tensors)
+        except Exception:
+            logger.exception("[diffusion-disagg] typed connector put failed for %s", payload.request_id)
+            success, size, metadata = False, 0, None
+        if not success or metadata is None:
+            custom_output[self._TYPED_STAGE_PAYLOAD_KEY] = wire_payload
+            return custom_output
+
+        custom_output[self._STAGE_PAYLOAD_HANDLE_KEY] = {
+            "key": key,
+            "from_stage": from_stage,
+            "to_stage": to_stage,
+            "metadata": metadata,
+            "boundary": payload.boundary.value,
+            "payload_version": payload.payload_version,
+            "request_id": payload.request_id,
+            "scalar_fields": payload.scalar_fields,
+            "private_scalar_fields": payload.private_scalar_fields,
+            "tensor_names": tensor_names,
+            "private_tensor_names": private_tensor_names,
+        }
+        logger.info(
+            "[diffusion-disagg] typed connector put req=%s key=%s size=%d boundary=%s",
+            payload.request_id,
+            key,
+            size,
+            payload.boundary.value,
+        )
+        return custom_output
+
+    def _recv_typed_stage_payload(self, request_id: str, prompt: object) -> StagePayload | None:
+        if not isinstance(prompt, dict):
+            return None
+        wire_payload = prompt.get(self._TYPED_STAGE_PAYLOAD_KEY)
+        handle = prompt.get(self._STAGE_PAYLOAD_HANDLE_KEY)
+        if isinstance(handle, dict):
+            connector = self._stage_payload_connector()
+            if connector is not None:
+                from_stage = str(handle.get("from_stage", "0"))
+                to_stage = str(handle.get("to_stage", "1"))
+                key = str(handle.get("key", f"{request_id}:stage_payload"))
+                try:
+                    result = connector.get(from_stage, to_stage, key, metadata=handle.get("metadata"))
+                except Exception:
+                    logger.exception("[diffusion-disagg] typed connector get failed for %s", request_id)
+                    result = None
+                if result:
+                    received_tensors, size = result
+                    if not isinstance(received_tensors, list):
+                        received_tensors = [received_tensors]
+                    tensor_names = list(handle.get("tensor_names", ()))
+                    private_tensor_names = list(handle.get("private_tensor_names", ()))
+                    expected_count = len(tensor_names) + len(private_tensor_names)
+                    if len(received_tensors) != expected_count:
+                        raise ValueError(
+                            f"Received {len(received_tensors)} stage tensors for {request_id}, "
+                            f"expected {expected_count}."
+                        )
+                    split_index = len(tensor_names)
+                    wire_payload = {
+                        "request_id": handle.get("request_id", request_id),
+                        "boundary": handle.get("boundary"),
+                        "payload_version": handle.get("payload_version", 1),
+                        "scalar_fields": handle.get("scalar_fields", {}),
+                        "private_scalar_fields": handle.get("private_scalar_fields", {}),
+                        "tensor_fields": dict(zip(tensor_names, received_tensors[:split_index])),
+                        "private_tensor_fields": dict(zip(private_tensor_names, received_tensors[split_index:])),
+                    }
+                    logger.info(
+                        "[diffusion-disagg] typed connector get req=%s key=%s size=%d",
+                        request_id,
+                        key,
+                        size,
+                    )
+        if wire_payload is None:
+            return None
+        payload = self._stage_payload_from_wire(wire_payload)
+        if payload.request_id != request_id:
+            raise ValueError(f"Received StagePayload for request {payload.request_id!r}, expected {request_id!r}.")
+        for fields in (payload.tensor_fields, payload.private_tensor_fields):
+            for name, tensor in list(fields.items()):
+                if hasattr(tensor, "to"):
+                    fields[name] = tensor.to(self.device)
+        return payload
+
+    def _maybe_send_stage_payload(self, reqs: list, outputs: list) -> None:
+        """Sender hook: register this stage's declared payload for transfer.
+
+        Runs on any producer stage that declares ``stage_payload_keys``.  For
+        each output carrying those keys on ``custom_output``, ``put`` the payload
+        into the connector and stash the returned transfer handle so the
+        downstream stage can ``get`` it.  The inline payload is left in place as
+        a fallback.  Consumer stages (whose forward output does not contain the
+        declared keys) naturally no-op here.
+        """
+        payload_keys = self._stage_payload_keys()
+        if not payload_keys:
+            return
+        connector = self._stage_payload_connector()
+        if connector is None:
+            return
+        mgr = self.kv_transfer_manager
+        from_stage = str(getattr(mgr.config, "from_stage", None) or "0")
+        to_stage = str(getattr(mgr.config, "to_stage", None) or "1")
+        for req, output in zip(reqs, outputs):
+            custom = getattr(output, "custom_output", None)
+            if not isinstance(custom, dict):
+                continue
+            payload = {k: custom[k] for k in payload_keys if custom.get(k) is not None}
+            if not payload:
+                continue
+            key = f"{req.request_id}:stage_payload"
+            try:
+                success, size, metadata = connector.put(from_stage, to_stage, key, payload)
+            except Exception:
+                logger.exception("[diffusion-disagg] connector put failed for %s", req.request_id)
+                continue
+            if success and metadata is not None:
+                handle = {
+                    "key": key,
+                    "from_stage": from_stage,
+                    "to_stage": to_stage,
+                    "metadata": metadata,
+                    "payload_keys": list(payload.keys()),
+                }
+                custom[self._STAGE_PAYLOAD_HANDLE_KEY] = handle
+                # Back-compat alias for encode -> denoise edges.
+                custom[self._LEGACY_ENCODE_HANDLE_KEY] = handle
+                logger.info(
+                    "[diffusion-disagg] connector put req=%s key=%s size=%d keys=%s",
+                    req.request_id,
+                    key,
+                    size,
+                    list(payload.keys()),
+                )
+
+    def _maybe_recv_stage_payload(self, req: OmniDiffusionRequest) -> None:
+        """Receiver hook: pull the upstream stage payload via the connector.
+
+        Runs whenever the incoming prompt carries a transfer handle (regardless
+        of role), ``get`` the payload from the connector and write its tensors
+        onto the prompt dict.  On any failure the inline payload (if present)
+        remains in effect.
+        """
+        prompt = getattr(req, "prompt", None)
+        if not isinstance(prompt, dict):
+            return
+        handle = prompt.get(self._STAGE_PAYLOAD_HANDLE_KEY) or prompt.get(self._LEGACY_ENCODE_HANDLE_KEY)
+        if not isinstance(handle, dict):
+            return
+        connector = self._stage_payload_connector()
+        if connector is None:
+            return
+        from_stage = str(handle.get("from_stage", "0"))
+        to_stage = str(handle.get("to_stage", "1"))
+        key = handle.get("key", f"{req.request_id}:stage_payload")
+        try:
+            result = connector.get(from_stage, to_stage, key, metadata=handle.get("metadata"))
+        except Exception:
+            logger.exception("[diffusion-disagg] connector get failed for %s", getattr(req, "request_id", "?"))
+            return
+        if not result:
+            logger.warning("[diffusion-disagg] connector get returned no payload for key=%s", key)
+            return
+        payload, size = result
+        if not isinstance(payload, dict):
+            logger.warning("[diffusion-disagg] connector get unexpected payload %s for key=%s", type(payload), key)
+            return
+        # Prefer the keys recorded on the handle; fall back to whatever the
+        # payload carries so the schema stays declarative end-to-end.
+        recv_keys = handle.get("payload_keys") or list(payload.keys())
+        for k in recv_keys:
+            tensor = payload.get(k)
+            if tensor is not None:
+                prompt[k] = tensor.to(self.device) if hasattr(tensor, "to") else tensor
+        logger.info(
+            "[diffusion-disagg] connector get req=%s key=%s size=%d keys=%s",
+            getattr(req, "request_id", "?"),
+            key,
+            size,
+            recv_keys,
+        )
+
     def _prepare_request_for_forward(
         self,
         req: OmniDiffusionRequest,
@@ -339,8 +601,11 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
         kv_prefetch_jobs: dict | None = None,
         use_prefetch: bool = False,
     ) -> None:
+        # Diffusion disaggregation: pull the upstream stage payload over the
+        # connector before forward.
+        self._maybe_recv_stage_payload(req)
         # Receive AR KV. Single-request execution can use the prefetch path:
-        # consume prior-forward payload, sync-fallback on miss; request-batch
+        # consume prior-forward payload, synchronously receive on miss; request-batch
         # execution keeps the synchronous per-request receive path.
         kv_recv_t0 = time.perf_counter()
         if use_prefetch and self._kv_prefetch_enabled:
@@ -364,8 +629,6 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
         if req.sampling_params.generator is None and req.sampling_params.seed is not None:
             if req.sampling_params.generator_device is not None:
                 gen_device = req.sampling_params.generator_device
-            elif self.device.type == "cpu":
-                gen_device = "cpu"
             else:
                 gen_device = self.device
             req.sampling_params.generator = torch.Generator(device=gen_device).manual_seed(req.sampling_params.seed)
@@ -467,7 +730,15 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
 
             with set_forward_context(vllm_config=self.vllm_config, omni_diffusion_config=od_config):
                 with record_function(record_name):
-                    raw_outputs = self.pipeline.forward(batch)
+                    # Stage dispatch is owned by the pipeline: pipelines that
+                    # support per-stage roles (e.g. Encode/Generation (EG)
+                    # disaggregation) expose ``run_stage`` and decide internally
+                    # whether to encode only or run the full forward pass.
+                    run_stage = getattr(self.pipeline, "run_stage", None)
+                    if callable(run_stage):
+                        raw_outputs = run_stage(batch)
+                    else:
+                        raw_outputs = self.pipeline.forward(batch)
                     outputs = _normalize_pipeline_outputs(
                         raw_outputs,
                         expected_count=len(reqs),
@@ -492,21 +763,11 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
                 and od_config.enable_cache_dit_summary
             ):
                 cache_summary(self.pipeline, details=True)
-
+        # Diffusion disaggregation: register this stage's declared payload for
+        # connector transfer to the downstream stage.
+        if outputs:
+            self._maybe_send_stage_payload(reqs, outputs)
         return self._runner_output_from_outputs(reqs, outputs)
-
-    def _attach_stepwise_metrics(
-        self,
-        state: DiffusionRequestState,
-        output: DiffusionOutput,
-        *,
-        is_primary: bool,
-    ) -> None:
-        merge_stage_durations(
-            state,
-            consume_pipeline_stage_durations(self.pipeline),
-        )
-        attach_stage_durations(state, output)
 
     def execute_model(self, req: OmniDiffusionRequest, kv_prefetch_jobs: dict | None = None) -> DiffusionOutput:
         """
@@ -563,240 +824,3 @@ class DiffusionModelRunner(OmniConnectorModelRunnerMixin):
     def supports_step_mode(self) -> bool:
         """Return whether current pipeline supports step execution."""
         return self.pipeline is not None and supports_step_execution(self.pipeline)
-
-    def _update_states(
-        self, scheduler_output: DiffusionSchedulerOutput
-    ) -> tuple[list[DiffusionRequestState], list[str]]:
-        """Step-before update: cleanup finished requests and get/create one running state."""
-        for request_id in scheduler_output.finished_req_ids:
-            self.state_cache.pop(request_id, None)
-
-        resolved: list[DiffusionRequestState] = []
-        new_request_ids: list[str] = []
-        try:
-            # process new requests
-            for sched_new_req in scheduler_output.scheduled_new_reqs:
-                request_id = sched_new_req.request_id
-                new_request_ids.append(request_id)
-                if request_id in self.state_cache:
-                    raise ValueError(f"Received duplicate new-request payload for cached request {request_id}.")
-                new_state = DiffusionRequestState(
-                    request_id=request_id,
-                    sampling=copy.deepcopy(sched_new_req.req.sampling_params),
-                    prompt=sched_new_req.req.prompt,
-                    kv_sender_info=sched_new_req.req.kv_sender_info,
-                )
-                state_req = copy.copy(sched_new_req.req)
-                state_req.sampling_params = new_state.sampling
-                self.kv_transfer_manager.receive_multi_kv_cache_distributed(
-                    state_req,
-                    cfg_kv_collect_func=getattr(self.od_config, "cfg_kv_collect_func", None),
-                    target_device=self.target_device,
-                )
-                self.state_cache[request_id] = new_state
-                resolved.append(new_state)
-
-            # process cached requests
-            for request_id in scheduler_output.scheduled_cached_reqs.request_ids:
-                state = self.state_cache.get(request_id)
-                if state is None:
-                    raise ValueError(f"Missing cached state for request {request_id}.")
-                resolved.append(state)
-        except Exception:
-            for request_id in new_request_ids:
-                self.state_cache.pop(request_id, None)
-            raise
-
-        return resolved, new_request_ids
-
-    def _prepare_batch_inputs(self, states: list[DiffusionRequestState], new_request_ids: list[str]) -> InputBatch:
-        # process new reqs
-        for state in states:
-            if state.request_id in new_request_ids:
-                # set generator
-                if state.sampling.generator is None and state.sampling.seed is not None:
-                    if state.sampling.generator_device is not None:
-                        gen_device = state.sampling.generator_device
-                    elif self.device.type == "cpu":
-                        gen_device = "cpu"
-                    else:
-                        gen_device = self.device
-                    state.sampling.generator = torch.Generator(device=gen_device).manual_seed(state.sampling.seed)
-                clear_pipeline_stage_durations(self.pipeline)
-                # encode
-                self.pipeline.prepare_encode(state)
-                merge_stage_durations(
-                    state,
-                    consume_pipeline_stage_durations(self.pipeline),
-                )
-
-        input_batch = InputBatch.make_batch(
-            states,
-            cached_batch=getattr(self, "input_batch", None),
-        )
-        self.input_batch = input_batch
-        return input_batch
-
-    def _update_states_after(
-        self,
-        states: list[DiffusionRequestState],
-        input_batch: InputBatch,
-        interrupted: bool = False,
-    ):
-        """Step-after update: clear cached state for completed request."""
-        gathered_latents = torch.cat([state.latents for state in states], dim=0)
-        if (
-            input_batch.latents.size() == gathered_latents.size()
-            and input_batch.latents.dtype == gathered_latents.dtype
-            and input_batch.latents.device == gathered_latents.device
-        ):
-            input_batch.latents.copy_(gathered_latents)
-        else:
-            input_batch.latents = gathered_latents.clone()
-
-        self.input_batch = input_batch
-        scatter_latents(states, input_batch)
-
-        for state in states:
-            if interrupted or state.request_denoise_completed:
-                self.state_cache.pop(state.request_id, None)
-
-    def _prepare_attn_metadata(self, input_batch: InputBatch) -> Any:
-        model_state = getattr(self, "model_state", None)
-        if model_state is None:
-            return {}
-        prepare_attn = getattr(model_state, "prepare_attn", None)
-        if not callable(prepare_attn):
-            return {}
-        return prepare_attn(input_batch)
-
-    def execute_stepwise(self, scheduler_output: DiffusionSchedulerOutput) -> BatchRunnerOutput:
-        """Execute one step for one scheduled request and return runner output."""
-        assert self.pipeline is not None, "Model not loaded. Call load_model() first."
-        if not self.supports_step_mode():
-            raise ValueError("Current pipeline does not support step execution.")
-        # Stepwise mode only supports the basic state-driven denoise path for now.
-        # Request-mode extras such as cache backends, editing inputs, and
-        # similar features are not supported here yet.
-        if self.od_config.cache_backend not in (None, "none"):
-            raise ValueError("Step mode does not support cache_backend yet.")
-
-        use_hsdp = self.od_config.parallel_config.use_hsdp
-        grad_context = torch.no_grad() if use_hsdp else torch.inference_mode()
-        with grad_context:
-            had_active_states = bool(self.state_cache)
-            states, new_request_ids = self._update_states(scheduler_output)
-            is_primary = not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
-            if new_request_ids and not had_active_states and is_primary and current_omni_platform.is_available():
-                current_omni_platform.reset_peak_memory_stats()
-            input_batch = self._prepare_batch_inputs(states, new_request_ids)
-            attn_metadata = self._prepare_attn_metadata(input_batch)
-
-            with set_forward_context(
-                vllm_config=self.vllm_config,
-                omni_diffusion_config=self.od_config,
-                attn_metadata=attn_metadata,
-            ):
-                clear_pipeline_stage_durations(self.pipeline)
-                noise_pred = self.pipeline.denoise_step(input_batch, states=states)
-                denoise_stage_durations = consume_pipeline_stage_durations(self.pipeline)
-                for state in states:
-                    merge_stage_durations(
-                        state,
-                        denoise_stage_durations,
-                    )
-
-                runner_output_list = []
-                pipeline_interrupted = getattr(self.pipeline, "interrupt", False)
-                if noise_pred is None and pipeline_interrupted:
-                    for state in states:
-                        runner_output_list.append(
-                            RunnerOutput(
-                                request_id=state.request_id,
-                                step_index=state.step_index,
-                                finished=True,
-                                result=DiffusionOutput(error="stepwise denoise interrupted"),
-                            )
-                        )
-
-                else:
-                    offset = 0
-                    for req in states:
-                        row_num = req.latents.shape[0]
-                        try:
-                            self.pipeline.step_scheduler(
-                                req, noise_pred[offset : offset + row_num] if noise_pred is not None else None
-                            )
-                            if self.od_config.streaming_output:
-                                should_decode = req.chunk_denoise_completed
-                            else:
-                                should_decode = req.denoise_completed
-
-                            if should_decode:
-                                clear_pipeline_stage_durations(self.pipeline)
-                                result = self.pipeline.post_decode(req)
-                                if result is not None:
-                                    self._attach_stepwise_metrics(
-                                        req,
-                                        result,
-                                        is_primary=is_primary,
-                                    )
-                            else:
-                                result = None
-                            # finished should be computed after post_decode() advanced chunk_index
-                            finished = (
-                                req.request_denoise_completed
-                                if self.od_config.streaming_output
-                                else req.denoise_completed
-                            )
-                            runner_output_list.append(
-                                RunnerOutput(
-                                    request_id=req.request_id,
-                                    step_index=req.step_index,
-                                    finished=finished,
-                                    result=result,
-                                )
-                            )
-                            offset = offset + row_num
-                        except Exception as per_req_exc:
-                            offset = offset + row_num
-                            logger.error(
-                                "Stepwise per-request error for %s: %s",
-                                req.request_id,
-                                per_req_exc,
-                                exc_info=True,
-                            )
-                            runner_output_list.append(
-                                RunnerOutput(
-                                    request_id=req.request_id,
-                                    step_index=req.step_index,
-                                    finished=True,
-                                    result=DiffusionOutput(error=str(per_req_exc)),
-                                )
-                            )
-
-                    if noise_pred is not None and offset != noise_pred.shape[0]:
-                        raise ValueError(
-                            f"Stepwise noise_pred consumed {offset} rows, "
-                            f"but batched noise_pred has {noise_pred.shape[0]} rows."
-                        )
-
-                if is_primary:
-                    batch_peak_memory_mb = self._sample_peak_memory_mb()
-                    states_by_id = {state.request_id: state for state in states}
-                    for state in states:
-                        state.peak_memory_mb = max(state.peak_memory_mb, batch_peak_memory_mb)
-                    for runner_output in runner_output_list:
-                        if runner_output.result is None:
-                            continue
-                        state = states_by_id.get(runner_output.request_id)
-                        if state is None:
-                            continue
-                        runner_output.result.peak_memory_mb = max(
-                            runner_output.result.peak_memory_mb,
-                            state.peak_memory_mb,
-                        )
-
-                self._update_states_after(states, input_batch, pipeline_interrupted)
-
-                return BatchRunnerOutput.from_list(runner_output_list)

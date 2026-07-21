@@ -19,6 +19,7 @@ from vllm.model_executor.layers.quantization.base_config import QuantizationConf
 from vllm.model_executor.models.utils import AutoWeightsLoader
 from vllm.sequence import IntermediateTensors
 
+from vllm_omni.config.stage_config import resolve_diffusion_stage_role
 from vllm_omni.diffusion.data import DiffusionOutput, OmniDiffusionConfig
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import DistributedAutoencoderKLWan
 from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
@@ -28,15 +29,22 @@ from vllm_omni.diffusion.forward_context import set_forward_context_denoise_step
 from vllm_omni.diffusion.model_loader.diffusers_loader import DiffusersPipelineLoader
 from vllm_omni.diffusion.model_loader.hub_prefetch import from_pretrained_with_prefetch, prefetch_subfolders
 from vllm_omni.diffusion.models.dmd2 import DMD2PipelineMixin
-from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
+from vllm_omni.diffusion.models.interface import (
+    StageBoundary,
+    StagePayload,
+    SupportsComponentDiscovery,
+    role_loads_component,
+)
 from vllm_omni.diffusion.models.progress_bar import ProgressBarMixin, _is_rank_zero
 from vllm_omni.diffusion.models.schedulers import FlowUniPCMultistepScheduler
+from vllm_omni.diffusion.models.step_mixin import DiffusionV2AtomDefaultsMixin
 from vllm_omni.diffusion.models.wan2_2.scheduling_wan_euler import WanEulerScheduler
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import WanTransformer3DModel
 from vllm_omni.diffusion.postprocess import interpolate_video_tensor
 from vllm_omni.diffusion.profiler.diffusion_pipeline_profiler import DiffusionPipelineProfilerMixin
 from vllm_omni.diffusion.request import OmniDiffusionRequest
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch
+from vllm_omni.diffusion.worker.utils import DiffusionRequestState
 from vllm_omni.inputs.data import OmniTextPrompt
 from vllm_omni.platforms import current_omni_platform
 
@@ -261,12 +269,16 @@ def get_wan22_pre_process_func(
 
 class Wan22Pipeline(
     nn.Module,
+    DiffusionV2AtomDefaultsMixin,
     PipelineParallelMixin,
     CFGParallelMixin,
     ProgressBarMixin,
     DiffusionPipelineProfilerMixin,
     SupportsComponentDiscovery,
 ):
+    supports_request_batch = True
+    supports_step_execution: ClassVar[bool] = True
+
     _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
     _vae_modules: ClassVar[list[str]] = ["vae"]
@@ -315,6 +327,23 @@ class Wan22Pipeline(
 
         self.boundary_ratio = od_config.boundary_ratio
 
+        # Diffusion stage role (Encode/Generation (EG) disaggregation and
+        # beyond). ``resolve_diffusion_stage_role`` maps the structured
+        # ``stage_role`` (falling back to the legacy ``model_stage`` string) to
+        # a ``DiffusionStageRole``. ``role_loads_component`` then decides, model
+        # -agnostically, which component groups this stage instantiates so an
+        # ENCODE stage drops the DiT + VAE, etc.  ``forward`` is never called on
+        # an encode-only stage.
+        self.stage_role = resolve_diffusion_stage_role(
+            getattr(od_config, "stage_role", None),
+            getattr(od_config, "model_stage", None),
+        )
+        role = self.stage_role.value
+        self.encode_only = not role_loads_component(role, "dit")
+        load_encoder = role_loads_component(role, "encoder")
+        load_dit = role_loads_component(role, "dit")
+        load_vae = role_loads_component(role, "vae")
+
         # Determine which transformers to load based on boundary_ratio
         # boundary_ratio=1.0: only load transformer_2 (low-noise stage only)
         # boundary_ratio=0.0: only load transformer (high-noise stage only)
@@ -323,6 +352,9 @@ class Wan22Pipeline(
         load_transformer_2 = self.has_transformer_2 and (
             self.boundary_ratio != 0.0 if self.boundary_ratio is not None else True
         )
+        if not load_dit:
+            load_transformer = False
+            load_transformer_2 = False
 
         # Set up weights sources for transformer(s)
         self.weights_sources = []
@@ -348,7 +380,11 @@ class Wan22Pipeline(
             )
 
         # See ``hub_prefetch.py`` for the transformers v5 subfolder race.
-        component_subfolders = ["tokenizer", "text_encoder", "vae"]
+        component_subfolders = []
+        if load_encoder:
+            component_subfolders.extend(["tokenizer", "text_encoder"])
+        if load_vae:
+            component_subfolders.append("vae")
         prefetch_subfolders(
             model,
             component_subfolders,
@@ -359,29 +395,36 @@ class Wan22Pipeline(
         # cache is still half-written (the missing-shard ``OSError`` and the
         # default-``UMT5Config`` size-mismatch ``RuntimeError`` seen on multi
         # -worker HSDP / ring launches), instead of crashing the worker.
-        self.tokenizer = from_pretrained_with_prefetch(
-            AutoTokenizer.from_pretrained,
-            model,
-            subfolder="tokenizer",
-            prefetch_list=component_subfolders,
-            local_files_only=local_files_only,
-        )
-        self.text_encoder = from_pretrained_with_prefetch(
-            UMT5EncoderModel.from_pretrained,
-            model,
-            subfolder="text_encoder",
-            prefetch_list=component_subfolders,
-            local_files_only=local_files_only,
-            torch_dtype=dtype,
-        ).to(self.device)
-        self.vae = from_pretrained_with_prefetch(
-            DistributedAutoencoderKLWan.from_pretrained,
-            model,
-            subfolder="vae",
-            prefetch_list=component_subfolders,
-            local_files_only=local_files_only,
-            torch_dtype=dtype,
-        ).to(self.device)
+        if load_encoder:
+            self.tokenizer = from_pretrained_with_prefetch(
+                AutoTokenizer.from_pretrained,
+                model,
+                subfolder="tokenizer",
+                prefetch_list=component_subfolders,
+                local_files_only=local_files_only,
+            )
+            self.text_encoder = from_pretrained_with_prefetch(
+                UMT5EncoderModel.from_pretrained,
+                model,
+                subfolder="text_encoder",
+                prefetch_list=component_subfolders,
+                local_files_only=local_files_only,
+                torch_dtype=dtype,
+            ).to(self.device)
+        else:
+            self.tokenizer = None
+            self.text_encoder = None
+        if not load_vae:
+            self.vae = None
+        else:
+            self.vae = from_pretrained_with_prefetch(
+                DistributedAutoencoderKLWan.from_pretrained,
+                model,
+                subfolder="vae",
+                prefetch_list=component_subfolders,
+                local_files_only=local_files_only,
+                torch_dtype=dtype,
+            ).to(self.device)
 
         # Initialize transformers with correct config (weights loaded via load_weights)
         if load_transformer:
@@ -401,6 +444,10 @@ class Wan22Pipeline(
             self.transformer_config = self.transformer.config
         elif load_transformer_2:
             self.transformer_config = self.transformer_2.config
+        elif self.encode_only:
+            # Encode-only stage has no transformer; ``forward`` is never called
+            # so a transformer config is not required.
+            self.transformer_config = None
         else:
             raise RuntimeError("No transformer loaded")
 
@@ -441,7 +488,452 @@ class Wan22Pipeline(
     def current_timestep(self):
         return self._current_timestep
 
-    def diffuse(
+    def init_state(self, state: DiffusionRequestState) -> DiffusionRequestState:
+        state = DiffusionV2AtomDefaultsMixin.init_state(self, state)
+        state.extra["stage_role"] = self.stage_role.value
+        return state
+
+    @staticmethod
+    def _state_prompt_fields(state: DiffusionRequestState) -> tuple[Any, Any]:
+        if isinstance(state.prompt, str):
+            return state.prompt, None
+        if state.prompt is None:
+            return None, None
+        return state.prompt.get("prompt"), state.prompt.get("negative_prompt")
+
+    def _state_generation_context(self, state: DiffusionRequestState) -> dict[str, Any]:
+        sampling = state.sampling
+        prompt, negative_prompt = self._state_prompt_fields(state)
+        prompt_embeds = state.prompt_embeds
+        negative_prompt_embeds = state.negative_prompt_embeds
+        if isinstance(state.prompt, dict):
+            if prompt_embeds is None:
+                prompt_embeds = state.prompt.get("prompt_embeds")
+            if negative_prompt_embeds is None:
+                negative_prompt_embeds = state.prompt.get("negative_prompt_embeds")
+        if prompt_embeds is not None:
+            prompt = None
+        if negative_prompt_embeds is not None:
+            negative_prompt = None
+
+        guidance_low = sampling.guidance_scale if sampling.guidance_scale_provided else 4.0
+        guidance_high = sampling.guidance_scale_2 if sampling.guidance_scale_2 is not None else guidance_low
+        boundary_ratio = self.boundary_ratio if self.boundary_ratio is not None else sampling.boundary_ratio
+        if boundary_ratio is None:
+            boundary_ratio = 0.875
+
+        return {
+            "prompt": prompt,
+            "negative_prompt": negative_prompt,
+            "prompt_embeds": prompt_embeds,
+            "negative_prompt_embeds": negative_prompt_embeds,
+            "height": sampling.height or 480,
+            "width": sampling.width or 832,
+            "num_frames": sampling.num_frames or 81,
+            "num_inference_steps": sampling.num_inference_steps or 40,
+            "num_outputs_per_prompt": sampling.num_outputs_per_prompt or 1,
+            "max_sequence_length": sampling.max_sequence_length or 512,
+            "guidance_low": guidance_low,
+            "guidance_high": guidance_high,
+            "boundary_ratio": boundary_ratio,
+            "output_type": sampling.output_type or "np",
+        }
+
+    def check_inputs(self, state: DiffusionRequestState) -> DiffusionRequestState:
+        context = self._state_generation_context(state)
+        self._check_generation_inputs(
+            prompt=context["prompt"],
+            negative_prompt=context["negative_prompt"],
+            height=context["height"],
+            width=context["width"],
+            prompt_embeds=context["prompt_embeds"],
+            negative_prompt_embeds=context["negative_prompt_embeds"],
+            guidance_scale_2=context["guidance_high"],
+            boundary_ratio=context["boundary_ratio"],
+        )
+        return state
+
+    def encode(self, state: DiffusionRequestState) -> DiffusionRequestState:
+        context = self._state_generation_context(state)
+        prompt_embeds = context["prompt_embeds"]
+        negative_prompt_embeds = context["negative_prompt_embeds"]
+        needs_cfg = context["guidance_low"] > 1.0 or context["guidance_high"] > 1.0
+
+        if prompt_embeds is None:
+            if self.text_encoder is None:
+                raise ValueError(f"Request {state.request_id} has no prompt_embeds and this stage has no text encoder.")
+            prompt_embeds, negative_prompt_embeds = self.encode_prompt(
+                prompt=context["prompt"],
+                negative_prompt=context["negative_prompt"],
+                do_classifier_free_guidance=needs_cfg,
+                num_videos_per_prompt=context["num_outputs_per_prompt"],
+                max_sequence_length=context["max_sequence_length"],
+                device=self.device,
+                dtype=self.text_encoder.dtype,
+            )
+        else:
+            if self.transformer is not None:
+                dtype = self.transformer.dtype
+            elif self.transformer_2 is not None:
+                dtype = self.transformer_2.dtype
+            elif self.text_encoder is not None:
+                dtype = self.text_encoder.dtype
+            else:
+                raise RuntimeError("Wan stage has no component that defines the prompt embedding dtype.")
+            prompt_embeds = prompt_embeds.to(device=self.device, dtype=dtype)
+            if negative_prompt_embeds is not None:
+                negative_prompt_embeds = negative_prompt_embeds.to(device=self.device, dtype=dtype)
+            elif needs_cfg:
+                raise ValueError(
+                    "negative_prompt_embeds must be provided when prompt_embeds are given and guidance > 1."
+                )
+
+        state.prompt_embeds = prompt_embeds
+        state.negative_prompt_embeds = negative_prompt_embeds
+        state.do_true_cfg = needs_cfg and negative_prompt_embeds is not None
+        state.extra.update(
+            {
+                "boundary_ratio": context["boundary_ratio"],
+                "decode_height": context["height"],
+                "decode_width": context["width"],
+                "guidance_high": context["guidance_high"],
+                "guidance_low": context["guidance_low"],
+                "num_frames": context["num_frames"],
+                "num_inference_steps": context["num_inference_steps"],
+                "output_type": context["output_type"],
+            }
+        )
+        return state
+
+    def pack_stage_state(
+        self,
+        state: DiffusionRequestState,
+        boundary: StageBoundary,
+    ) -> StagePayload:
+        if boundary == StageBoundary.ENCODE_TO_DIT:
+            if state.prompt_embeds is None:
+                raise ValueError(f"Request {state.request_id} has no prompt_embeds to transfer.")
+            tensor_fields = {"prompt_embeds": state.prompt_embeds}
+            if state.negative_prompt_embeds is not None:
+                tensor_fields["negative_prompt_embeds"] = state.negative_prompt_embeds
+            private_scalar_fields = {
+                name: state.extra[name]
+                for name in (
+                    "boundary_ratio",
+                    "decode_height",
+                    "decode_width",
+                    "guidance_high",
+                    "guidance_low",
+                    "num_frames",
+                    "num_inference_steps",
+                    "output_type",
+                )
+                if name in state.extra
+            }
+            return StagePayload(
+                request_id=state.request_id,
+                boundary=boundary,
+                scalar_fields={"do_true_cfg": state.do_true_cfg},
+                tensor_fields=tensor_fields,
+                private_scalar_fields=private_scalar_fields,
+                private_tensor_fields={},
+            )
+
+        if boundary == StageBoundary.DIT_TO_DECODE:
+            if state.latents is None:
+                raise ValueError(f"Request {state.request_id} has no latents to transfer.")
+            private_tensors = {
+                name: state.extra[name]
+                for name in ("first_frame_mask", "latent_condition")
+                if isinstance(state.extra.get(name), torch.Tensor)
+            }
+            return StagePayload(
+                request_id=state.request_id,
+                boundary=boundary,
+                scalar_fields={},
+                tensor_fields={"latents": state.latents},
+                private_scalar_fields={name: state.extra[name] for name in ("output_type",) if name in state.extra},
+                private_tensor_fields=private_tensors,
+            )
+
+        raise ValueError(f"Unsupported Wan stage payload boundary: {boundary!r}.")
+
+    def unpack_stage_state(
+        self,
+        payload: StagePayload,
+        state: DiffusionRequestState,
+    ) -> DiffusionRequestState:
+        if payload.payload_version != 1:
+            raise ValueError(f"Unsupported StagePayload version: {payload.payload_version}.")
+        if payload.request_id != state.request_id:
+            raise ValueError(
+                f"StagePayload request_id {payload.request_id!r} does not match state {state.request_id!r}."
+            )
+        if payload.boundary == StageBoundary.ENCODE_TO_DIT:
+            prompt_embeds = payload.tensor_fields.get("prompt_embeds")
+            if not isinstance(prompt_embeds, torch.Tensor):
+                raise ValueError("ENCODE_TO_DIT payload requires tensor field 'prompt_embeds'.")
+            state.prompt_embeds = prompt_embeds
+            state.negative_prompt_embeds = payload.tensor_fields.get("negative_prompt_embeds")
+            state.do_true_cfg = bool(payload.scalar_fields.get("do_true_cfg", False))
+        elif payload.boundary == StageBoundary.DIT_TO_DECODE:
+            latents = payload.tensor_fields.get("latents")
+            if not isinstance(latents, torch.Tensor):
+                raise ValueError("DIT_TO_DECODE payload requires tensor field 'latents'.")
+            state.latents = latents
+        else:
+            raise ValueError(f"Unsupported Wan stage payload boundary: {payload.boundary!r}.")
+        state.extra.update(payload.private_scalar_fields)
+        state.extra.update(payload.private_tensor_fields)
+        return state
+
+    @property
+    def interrupt(self) -> bool:
+        return bool(getattr(self, "_interrupt", False))
+
+    def prepare(self, state: DiffusionRequestState) -> DiffusionRequestState:
+        if state.prompt_embeds is None:
+            raise ValueError(f"Request {state.request_id} has no prompt_embeds after encode/unpack.")
+        if self.transformer_config is None:
+            raise RuntimeError("Wan denoise preparation requires a loaded transformer.")
+
+        height = int(state.extra.get("decode_height", state.sampling.height or 480))
+        width = int(state.extra.get("decode_width", state.sampling.width or 832))
+        patch_size = self.transformer_config.patch_size
+        alignment = self.vae_scale_factor_spatial * patch_size[1]
+        height = (height // alignment) * alignment
+        width = (width // alignment) * alignment
+        num_frames = int(state.extra.get("num_frames", state.sampling.num_frames or 81))
+        if num_frames % self.vae_scale_factor_temporal != 1:
+            num_frames = num_frames // self.vae_scale_factor_temporal * self.vae_scale_factor_temporal + 1
+        num_frames = max(num_frames, 1)
+        state.extra["decode_height"] = height
+        state.extra["decode_width"] = width
+        state.extra["num_frames"] = num_frames
+
+        sample_solver = str((state.sampling.extra_args or {}).get("sample_solver", self._sample_solver)).lower()
+        if sample_solver not in WAN_SAMPLE_SOLVER_CHOICES:
+            raise ValueError(
+                f"Invalid sample_solver={sample_solver!r}. Expected one of: {sorted(WAN_SAMPLE_SOLVER_CHOICES)}"
+            )
+        raw_flow_shift = (state.sampling.extra_args or {}).get("flow_shift", self._flow_shift)
+        flow_shift = float(raw_flow_shift)
+        state.scheduler = build_wan_scheduler(sample_solver, flow_shift)
+        num_steps = int(state.extra.get("num_inference_steps", state.sampling.num_inference_steps or 40))
+        state.scheduler.set_timesteps(num_steps, device=self.device)
+        state.timesteps = state.scheduler.timesteps
+        state.step_index = 0
+
+        boundary_ratio = float(state.extra.get("boundary_ratio", 0.875))
+        state.extra["boundary_timestep"] = boundary_ratio * state.scheduler.config.num_train_timesteps
+        state.extra.setdefault("attention_kwargs", {})
+        state.extra["dtype"] = state.prompt_embeds.dtype
+        self._num_timesteps = len(state.timesteps)
+
+        if isinstance(state.prompt, dict):
+            multi_modal_data = state.prompt.get("multi_modal_data", {})
+        else:
+            multi_modal_data = {}
+        raw_image = multi_modal_data.get("image")
+        if isinstance(raw_image, list):
+            if len(raw_image) > 1:
+                logger.warning("Only one image is supported by Wan step execution; using the first image.")
+            raw_image = raw_image[0] if raw_image else None
+        if isinstance(raw_image, str):
+            raw_image = PIL.Image.open(raw_image)
+
+        batch_size = state.prompt_embeds.shape[0]
+        generator = state.sampling.generator
+        num_outputs_per_prompt = state.sampling.num_outputs_per_prompt or 1
+        if num_outputs_per_prompt > 1 and state.sampling.seed is not None and not isinstance(generator, list):
+            generator_device = state.sampling.generator_device or self.device
+            generator = [
+                torch.Generator(device=generator_device).manual_seed(state.sampling.seed)
+                for _ in range(num_outputs_per_prompt)
+            ]
+        if self.expand_timesteps and raw_image is not None:
+            from diffusers.video_processor import VideoProcessor
+
+            video_processor = VideoProcessor(vae_scale_factor=self.vae_scale_factor_spatial)
+            if isinstance(raw_image, PIL.Image.Image):
+                raw_image = raw_image.resize((width, height), PIL.Image.Resampling.LANCZOS)
+                image_tensor = video_processor.preprocess(raw_image, height=height, width=width)
+            else:
+                image_tensor = cast(torch.Tensor, raw_image)
+            state.latents = self.prepare_latents(
+                batch_size=batch_size,
+                num_channels_latents=self.transformer_config.out_channels,
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                dtype=torch.float32,
+                device=self.device,
+                generator=generator,
+                latents=state.sampling.latents,
+            )
+            image_tensor = image_tensor.unsqueeze(2).to(device=self.device, dtype=self.vae.dtype)
+            latent_condition = retrieve_latents(self.vae.encode(image_tensor), sample_mode="argmax")
+            latent_condition = latent_condition.repeat(batch_size, 1, 1, 1, 1)
+            latents_mean = (
+                torch.tensor(self.vae.config.latents_mean)
+                .view(1, self.vae.config.z_dim, 1, 1, 1)
+                .to(latent_condition.device, latent_condition.dtype)
+            )
+            latents_std = 1.0 / torch.tensor(self.vae.config.latents_std).view(1, self.vae.config.z_dim, 1, 1, 1).to(
+                latent_condition.device, latent_condition.dtype
+            )
+            latent_condition = ((latent_condition - latents_mean) * latents_std).to(torch.float32)
+            first_frame_mask = torch.ones(
+                1,
+                1,
+                state.latents.shape[2],
+                state.latents.shape[3],
+                state.latents.shape[4],
+                dtype=torch.float32,
+                device=self.device,
+            )
+            first_frame_mask[:, :, 0] = 0
+            state.extra["latent_condition"] = latent_condition
+            state.extra["first_frame_mask"] = first_frame_mask
+        else:
+            state.latents = self.prepare_latents(
+                batch_size=batch_size,
+                num_channels_latents=self.transformer_config.in_channels,
+                height=height,
+                width=width,
+                num_frames=num_frames,
+                dtype=torch.float32,
+                device=self.device,
+                generator=generator,
+                latents=state.sampling.latents,
+            )
+        return state
+
+    def denoise_step(self, input_batch) -> torch.Tensor | None:
+        if self.interrupt:
+            return None
+        if len(input_batch.states) != 1:
+            raise ValueError("Wan step execution currently requires max_num_seqs=1.")
+        state = input_batch.states[0]
+        timestep = state.current_timestep
+        if timestep is None:
+            raise ValueError(f"Request {state.request_id} has no current timestep.")
+        self._current_timestep = timestep
+        set_forward_context_denoise_step_idx(state.step_index)
+
+        boundary_timestep = state.extra.get("boundary_timestep")
+        guidance_low = float(state.extra["guidance_low"])
+        guidance_high = float(state.extra["guidance_high"])
+        if boundary_timestep is not None and timestep < boundary_timestep:
+            current_guidance_scale = guidance_high
+            current_model = self.transformer_2 if self.transformer_2 is not None else self.transformer
+        else:
+            current_guidance_scale = guidance_low
+            current_model = self.transformer if self.transformer is not None else self.transformer_2
+        if current_model is None:
+            raise RuntimeError("No Wan transformer is available for the current denoise step.")
+
+        latents = input_batch.latents
+        latent_condition = state.extra.get("latent_condition")
+        first_frame_mask = state.extra.get("first_frame_mask")
+        dtype = state.extra["dtype"]
+        if self.expand_timesteps and latent_condition is not None:
+            latent_model_input = ((1 - first_frame_mask) * latent_condition + first_frame_mask * latents).to(dtype)
+            patch_size = self.transformer_config.patch_size
+            patch_height = latents.shape[3] // patch_size[1]
+            patch_width = latents.shape[4] // patch_size[2]
+            patch_mask = first_frame_mask[:, :, :, :: patch_size[1], :: patch_size[2]]
+            patch_mask = patch_mask[:, :, :, :patch_height, :patch_width]
+            model_timestep = (patch_mask[0][0] * timestep).flatten().unsqueeze(0).expand(latents.shape[0], -1)
+        else:
+            latent_model_input = latents.to(dtype)
+            model_timestep = timestep.expand(latents.shape[0])
+
+        do_true_cfg = current_guidance_scale > 1.0 and input_batch.negative_prompt_embeds is not None
+        state.extra["current_do_true_cfg"] = do_true_cfg
+        positive_kwargs = {
+            "hidden_states": latent_model_input,
+            "timestep": model_timestep,
+            "encoder_hidden_states": input_batch.prompt_embeds,
+            "attention_kwargs": state.extra["attention_kwargs"],
+            "return_dict": False,
+            "current_model": current_model,
+        }
+        negative_kwargs = None
+        if do_true_cfg:
+            negative_kwargs = {
+                **positive_kwargs,
+                "encoder_hidden_states": input_batch.negative_prompt_embeds,
+            }
+        return self.predict_noise_maybe_with_cfg(
+            do_true_cfg=do_true_cfg,
+            true_cfg_scale=current_guidance_scale,
+            positive_kwargs=positive_kwargs,
+            negative_kwargs=negative_kwargs,
+            cfg_normalize=False,
+        )
+
+    def step_scheduler(
+        self,
+        state: DiffusionRequestState,
+        noise_pred: torch.Tensor,
+    ) -> DiffusionRequestState:
+        if self.interrupt:
+            return state
+        timestep = state.current_timestep
+        if timestep is None or state.latents is None or state.scheduler is None:
+            raise ValueError(f"Request {state.request_id} is missing scheduler state.")
+        state.latents = self.scheduler_step_maybe_with_cfg(
+            noise_pred,
+            timestep,
+            state.latents,
+            bool(state.extra.get("current_do_true_cfg", state.do_true_cfg)),
+            per_request_scheduler=state.scheduler,
+        )
+        state.step_index += 1
+        return state
+
+    def decode(self, state: DiffusionRequestState) -> DiffusionRequestState:
+        if state.latents is None:
+            raise ValueError(f"Request {state.request_id} has no latents to decode.")
+        latents = state.latents
+        latent_condition = state.extra.get("latent_condition")
+        first_frame_mask = state.extra.get("first_frame_mask")
+        if self.expand_timesteps and latent_condition is not None:
+            latents = (1 - first_frame_mask) * latent_condition + first_frame_mask * latents
+        if current_omni_platform.is_available():
+            current_omni_platform.empty_cache()
+        self._current_timestep = None
+
+        output_type = str(state.extra.get("output_type", state.sampling.output_type or "np"))
+        if output_type == "latent":
+            output = latents
+        else:
+            if self.vae is None:
+                raise RuntimeError("Wan decode requires a loaded VAE.")
+            latents = latents.to(self.vae.dtype)
+            latents_mean = (
+                torch.tensor(self.vae.config.latents_mean)
+                .view(1, self.vae.config.z_dim, 1, 1, 1)
+                .to(latents.device, latents.dtype)
+            )
+            latents_std = 1.0 / torch.tensor(self.vae.config.latents_std).view(1, self.vae.config.z_dim, 1, 1, 1).to(
+                latents.device, latents.dtype
+            )
+            output = self.vae.decode(latents / latents_std + latents_mean, return_dict=False)[0]
+        state.extra["decoded_output"] = DiffusionOutput(
+            output=output,
+            stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None,
+        )
+        return state
+
+    def postprocess(self, state: DiffusionRequestState) -> DiffusionOutput:
+        output = state.extra.get("decoded_output")
+        if not isinstance(output, DiffusionOutput):
+            raise ValueError(f"Request {state.request_id} has not been decoded.")
+        return output
+
+    def _diffuse_latents(
         self,
         latents: torch.Tensor,
         timesteps: torch.Tensor,
@@ -540,27 +1032,161 @@ class Wan22Pipeline(
 
         return latents
 
-    def forward(self, req: DiffusionRequestBatch) -> DiffusionOutput:
-        prompt: str | None = None
-        negative_prompt: str | None = None
-        prompt_embeds: torch.Tensor | None = None
-        negative_prompt_embeds: torch.Tensor | None = None
-        if len(req.prompts) > 1:
-            raise ValueError(
-                """This model only supports a single prompt, not a batched request.""",
-                """Please pass in a single prompt object or string, or a single-item list.""",
-            )
-        if len(req.prompts) == 1:
-            first_prompt = req.prompts[0]
-            prompt = first_prompt if isinstance(first_prompt, str) else (first_prompt.get("prompt") or "")
-            negative_prompt = None if isinstance(first_prompt, str) else first_prompt.get("negative_prompt")
+    def run_stage(self, batch: DiffusionRequestBatch) -> DiffusionOutput | list[DiffusionOutput]:
+        """Dispatch to the computation for this pipeline's stage role.
 
-        if not prompt:
-            raise ValueError("Prompt is required for Wan2.2 generation.")
+        Centralizes diffusion disaggregation dispatch so the model runner stays
+        stage-agnostic: an ENCODE stage runs just the text encoder, while every
+        other role runs the full diffusion forward pass (which internally skips
+        text encoding when upstream embeddings are supplied). Additional roles
+        (e.g. a standalone DECODE stage) plug in here without runner changes.
+        """
+        from vllm_omni.config.stage_config import DiffusionStageRole
 
-        height = req.sampling_params.height or 480
-        width = req.sampling_params.width or 832
-        num_frames = req.sampling_params.num_frames or 81
+        if self.stage_role == DiffusionStageRole.ENCODE:
+            return self.encode_batch(batch)
+        return self.forward(batch)
+
+    def encode_batch(self, batch: DiffusionRequestBatch) -> list[DiffusionOutput]:
+        if batch.num_reqs == 1:
+            return [self.encode_request(batch.requests[0])]
+
+        prompts: list[str] = []
+        negative_prompts: list[str | None] = []
+        for req in batch.requests:
+            if req.prompt is None:
+                raise ValueError("Prompt is required for the Wan text-encode stage.")
+            prompt = req.prompt if isinstance(req.prompt, str) else req.prompt.get("prompt")
+            negative_prompt = None if isinstance(req.prompt, str) else req.prompt.get("negative_prompt")
+            if prompt is None:
+                raise ValueError("Prompt is required for the Wan text-encode stage.")
+            prompts.append(prompt)
+            negative_prompts.append(negative_prompt)
+
+        first_sampling = batch.sampling_params_list[0]
+        device = self.device
+        dtype = self.text_encoder.dtype
+        guidance_scale = first_sampling.guidance_scale or 1.0
+        guidance_scale_2 = first_sampling.guidance_scale_2
+        do_classifier_free_guidance = guidance_scale > 1.0 or (guidance_scale_2 is not None and guidance_scale_2 > 1.0)
+
+        prompt_embeds, negative_prompt_embeds = self.encode_prompt(
+            prompt=prompts,
+            negative_prompt=negative_prompts,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+            num_videos_per_prompt=first_sampling.num_outputs_per_prompt or 1,
+            max_sequence_length=first_sampling.max_sequence_length or 512,
+            device=device,
+            dtype=dtype,
+        )
+
+        outputs: list[DiffusionOutput] = []
+        for idx in range(batch.num_reqs):
+            custom_output: dict[str, Any] = {"prompt_embeds": prompt_embeds[idx : idx + 1]}
+            if negative_prompt_embeds is not None:
+                custom_output["negative_prompt_embeds"] = negative_prompt_embeds[idx : idx + 1]
+            outputs.append(DiffusionOutput(output=None, custom_output=custom_output, to_cpu=True))
+        return outputs
+
+    def encode_request(self, req: OmniDiffusionRequest) -> DiffusionOutput:
+        """Run only the text encoder and emit prompt embeddings.
+
+        This is the "encode" stage of Encode/Generation (EG) disaggregation.
+        It runs UMT5 on the prompt (and the negative prompt when CFG is
+        requested) and returns the embeddings in ``DiffusionOutput.custom_output``
+        so a downstream diffusion stage can consume them via ``prompt_embeds`` /
+        ``negative_prompt_embeds`` and skip text encoding entirely.
+        """
+        if req.prompt is None:
+            raise ValueError("Prompt is required for the Wan text-encode stage.")
+
+        prompt = req.prompt if isinstance(req.prompt, str) else req.prompt.get("prompt")
+        negative_prompt = None if isinstance(req.prompt, str) else req.prompt.get("negative_prompt")
+        if prompt is None:
+            raise ValueError("Prompt is required for the Wan text-encode stage.")
+
+        device = self.device
+        dtype = self.text_encoder.dtype
+
+        guidance_scale = req.sampling_params.guidance_scale or 1.0
+        guidance_scale_2 = req.sampling_params.guidance_scale_2
+        do_classifier_free_guidance = guidance_scale > 1.0 or (guidance_scale_2 is not None and guidance_scale_2 > 1.0)
+
+        prompt_embeds, negative_prompt_embeds = self.encode_prompt(
+            prompt=prompt,
+            negative_prompt=negative_prompt,
+            do_classifier_free_guidance=do_classifier_free_guidance,
+            num_videos_per_prompt=req.sampling_params.num_outputs_per_prompt or 1,
+            max_sequence_length=req.sampling_params.max_sequence_length or 512,
+            device=device,
+            dtype=dtype,
+        )
+
+        custom_output: dict[str, Any] = {"prompt_embeds": prompt_embeds}
+        if negative_prompt_embeds is not None:
+            custom_output["negative_prompt_embeds"] = negative_prompt_embeds
+
+        # ``to_cpu`` moves the embedding tensors off-device at construction so
+        # they can cross a process / connector boundary to the decode stage
+        # without pinning a CUDA/XPU context on the receiver.
+        return DiffusionOutput(output=None, custom_output=custom_output, to_cpu=True)
+
+    def forward(
+        self,
+        req: DiffusionRequestBatch,
+        prompt: str | None = None,
+        negative_prompt: str | None = None,
+        height: int = 480,
+        width: int = 832,
+        num_inference_steps: int = 40,
+        guidance_scale: float | tuple[float, float] = 4.0,
+        frame_num: int = 81,
+        output_type: str | None = "np",
+        generator: torch.Generator | list[torch.Generator] | None = None,
+        prompt_embeds: torch.Tensor | None = None,
+        negative_prompt_embeds: torch.Tensor | None = None,
+        attention_kwargs: dict | None = None,
+        **kwargs,
+    ) -> DiffusionOutput | list[DiffusionOutput]:
+        sampling_params = req.sampling_params_list[0]
+        num_outputs_per_prompt = sampling_params.num_outputs_per_prompt or 1
+        if len(req.prompts) >= 1:
+            prompt_values = [p if isinstance(p, str) else p.get("prompt") for p in req.prompts]
+            negative_prompt_values = [None if isinstance(p, str) else p.get("negative_prompt") for p in req.prompts]
+            prompt = prompt_values[0] if len(prompt_values) == 1 else cast(list[str], prompt_values)
+            negative_prompt = negative_prompt_values[0] if len(negative_prompt_values) == 1 else negative_prompt_values
+            # Encode/Generation (EG) disaggregation: a precomputed text-encoder
+            # output may arrive in the prompt dict (emitted by an upstream
+            # ``text_encode`` stage). When present it takes precedence over the
+            # kwargs and bypasses ``encode_prompt`` below.
+            if prompt_embeds is None:
+                prompt_embeds = DiffusionRequestBatch.collate_tensors(
+                    [DiffusionRequestBatch.get_prompt_field(p, "prompt_embeds") for p in req.prompts],
+                    "prompt_embeds",
+                    None,
+                )
+            if negative_prompt_embeds is None:
+                negative_prompt_embeds = DiffusionRequestBatch.collate_tensors(
+                    [DiffusionRequestBatch.get_prompt_field(p, "negative_prompt_embeds") for p in req.prompts],
+                    "negative_prompt_embeds",
+                    None,
+                )
+            # ``check_inputs`` (diffusers semantics) forbids passing both the
+            # raw text and its precomputed embedding. When embeddings are
+            # supplied they take precedence, so drop the raw prompt text.
+            if prompt_embeds is not None:
+                prompt = None
+            if negative_prompt_embeds is not None:
+                negative_prompt = None
+            if prompt is not None and any(value is None for value in prompt_values):
+                raise ValueError("Prompt is required for each Wan2.2 batch request unless prompt_embeds are supplied.")
+
+        if prompt is None and prompt_embeds is None:
+            raise ValueError("Prompt or prompt_embeds is required for Wan2.2 generation.")
+
+        height = sampling_params.height or height
+        width = sampling_params.width or width
+        num_frames = sampling_params.num_frames if sampling_params.num_frames else frame_num
 
         # Ensure dimensions are compatible with VAE and patch size
         # For expand_timesteps mode, we need latent dims to be even (divisible by patch_size)
@@ -568,21 +1194,16 @@ class Wan22Pipeline(
         mod_value = self.vae_scale_factor_spatial * patch_size[1]  # 16*2=32 for TI2V, 8*2=16 for I2V
         height = (height // mod_value) * mod_value
         width = (width // mod_value) * mod_value
-        num_steps = 40 if req.sampling_params.num_inference_steps is None else req.sampling_params.num_inference_steps
+        num_steps = sampling_params.num_inference_steps or num_inference_steps
 
         # Respect per-request guidance_scale when explicitly provided.
-        if req.sampling_params.guidance_scale_provided:
-            guidance_scale = req.sampling_params.guidance_scale
-        else:
-            guidance_scale = 4.0
-
-        output_type = req.sampling_params.output_type or "np"
-        attention_kwargs: dict | None = None
+        if sampling_params.guidance_scale_provided:
+            guidance_scale = sampling_params.guidance_scale
 
         guidance_low = guidance_scale if isinstance(guidance_scale, (int, float)) else guidance_scale[0]
         guidance_high = (
-            req.sampling_params.guidance_scale_2
-            if req.sampling_params.guidance_scale_2 is not None
+            sampling_params.guidance_scale_2
+            if sampling_params.guidance_scale_2 is not None
             else (
                 guidance_scale[1]
                 if isinstance(guidance_scale, (list, tuple)) and len(guidance_scale) > 1
@@ -595,14 +1216,14 @@ class Wan22Pipeline(
         self._guidance_scale_2 = guidance_high
 
         # Prefer engine-configured boundary_ratio, but allow per-request fallback.
-        boundary_ratio = self.boundary_ratio if self.boundary_ratio is not None else req.sampling_params.boundary_ratio
+        boundary_ratio = self.boundary_ratio if self.boundary_ratio is not None else sampling_params.boundary_ratio
 
         if boundary_ratio is None:
             boundary_ratio = 0.875
             logger.warning("boundary_ratio is required for T2V generation. using default value 0.875")
 
         # validate shapes
-        self.check_inputs(
+        self._check_generation_inputs(
             prompt=prompt,
             negative_prompt=negative_prompt,
             height=height,
@@ -628,31 +1249,49 @@ class Wan22Pipeline(
             dtype = self.text_encoder.dtype
 
         # Seed / generator
-        generator = req.sampling_params.generator
-        if generator is None and req.sampling_params.seed is not None:
-            generator = torch.Generator(device=device).manual_seed(req.sampling_params.seed)
+        if generator is None:
+            generator = req.collate_request_generators(num_outputs_per_prompt, sampling_params.generator)
+        if generator is None:
+            seeds = [sampling.seed for sampling in req.sampling_params_list]
+            if any(seed is not None for seed in seeds):
+                if not all(seed is not None for seed in seeds):
+                    raise ValueError("Cannot batch Wan requests with a mix of provided and missing seeds.")
+                generator = [
+                    torch.Generator(device=device).manual_seed(cast(int, sampling.seed))
+                    for sampling in req.sampling_params_list
+                    for _ in range(sampling.num_outputs_per_prompt or 1)
+                ]
 
         if DEBUG_PERF:
             # Sync GPU before timing to ensure accurate measurements
             current_omni_platform.synchronize()
             _t_pipeline_start = time.perf_counter()
             _t_text_enc_start = _t_pipeline_start
-        prompt_embeds, negative_prompt_embeds = self.encode_prompt(
-            prompt=prompt,
-            negative_prompt=negative_prompt,
-            do_classifier_free_guidance=guidance_low > 1.0 or guidance_high > 1.0,
-            num_videos_per_prompt=req.sampling_params.num_outputs_per_prompt or 1,
-            max_sequence_length=req.sampling_params.max_sequence_length or 512,
-            device=device,
-            dtype=dtype,
-        )
+        if prompt_embeds is None:
+            prompt_embeds, negative_prompt_embeds = self.encode_prompt(
+                prompt=prompt,
+                negative_prompt=negative_prompt,
+                do_classifier_free_guidance=guidance_low > 1.0 or guidance_high > 1.0,
+                num_videos_per_prompt=num_outputs_per_prompt,
+                max_sequence_length=sampling_params.max_sequence_length or 512,
+                device=device,
+                dtype=dtype,
+            )
+        else:
+            prompt_embeds = prompt_embeds.to(device=device, dtype=dtype)
+            if negative_prompt_embeds is not None:
+                negative_prompt_embeds = negative_prompt_embeds.to(device=device, dtype=dtype)
+            elif guidance_low > 1.0 or guidance_high > 1.0:
+                raise ValueError(
+                    "negative_prompt_embeds must be provided when prompt_embeds are given and guidance > 1."
+                )
 
         if DEBUG_PERF:
             current_omni_platform.synchronize()
             _t_text_enc_ms = (time.perf_counter() - _t_text_enc_start) * 1000
 
-        sample_solver = resolve_wan_sample_solver(req, default=self._sample_solver)
-        flow_shift = resolve_wan_flow_shift(req, self.od_config)
+        sample_solver = resolve_wan_sample_solver(req.requests[0], default=self._sample_solver)
+        flow_shift = resolve_wan_flow_shift(req.requests[0], self.od_config)
         if sample_solver != self._sample_solver or abs(flow_shift - self._flow_shift) > 1e-6:
             self.scheduler = build_wan_scheduler(sample_solver, flow_shift)
             self._sample_solver = sample_solver
@@ -668,6 +1307,8 @@ class Wan22Pipeline(
 
         if DEBUG_PERF:
             _t_latent_prep_start = time.perf_counter()
+        if req.num_reqs > 1 and any(not isinstance(p, str) and p.get("multi_modal_data") for p in req.prompts):
+            raise ValueError("Batched Wan requests with multi_modal_data are not supported yet.")
         multi_modal_data = req.prompts[0].get("multi_modal_data", {}) if not isinstance(req.prompts[0], str) else None
         raw_image = multi_modal_data.get("image", None) if multi_modal_data is not None else None
         if isinstance(raw_image, list):
@@ -714,7 +1355,7 @@ class Wan22Pipeline(
                 dtype=torch.float32,
                 device=device,
                 generator=generator,
-                latents=req.sampling_params.latents,
+                latents=req.collate_request_tensors("latents", sampling_params.latents),
             )
 
             # Encode image condition
@@ -756,7 +1397,7 @@ class Wan22Pipeline(
                 dtype=torch.float32,
                 device=device,
                 generator=generator,
-                latents=req.sampling_params.latents,
+                latents=req.collate_request_tensors("latents", sampling_params.latents),
             )
         if DEBUG_PERF:
             current_omni_platform.synchronize()
@@ -767,7 +1408,7 @@ class Wan22Pipeline(
 
         if DEBUG_PERF:
             _t_denoise_start = time.perf_counter()
-        latents = self.diffuse(
+        latents = self._diffuse_latents(
             latents=latents,
             timesteps=timesteps,
             prompt_embeds=prompt_embeds,
@@ -833,9 +1474,14 @@ class Wan22Pipeline(
                     _t_pipeline_wall_ms - _t_stages_sum,
                 )
 
-        return DiffusionOutput(
-            output=output, stage_durations=self.stage_durations if hasattr(self, "stage_durations") else None
-        )
+        stage_durations = self.stage_durations if hasattr(self, "stage_durations") else None
+        return [
+            DiffusionOutput(
+                output=output[idx * num_outputs_per_prompt : (idx + 1) * num_outputs_per_prompt],
+                stage_durations=stage_durations,
+            )
+            for idx in range(req.num_reqs)
+        ]
 
     def predict_noise(
         self,
@@ -901,6 +1547,7 @@ class Wan22Pipeline(
         if do_classifier_free_guidance:
             negative_prompt = negative_prompt or ""
             negative_prompt = batch_size * [negative_prompt] if isinstance(negative_prompt, str) else negative_prompt
+            negative_prompt = [p or "" for p in negative_prompt]
             neg_text_inputs = self.tokenizer(
                 [self._prompt_clean(p) for p in negative_prompt],
                 padding="max_length",
@@ -961,10 +1608,17 @@ class Wan22Pipeline(
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         """Load weights using AutoWeightsLoader for vLLM integration."""
+        if self.encode_only:
+            # Encode-only stage: the UMT5 text encoder is fully loaded via
+            # ``from_pretrained`` in ``__init__`` and there are no DiT/VAE
+            # weight sources for this stage. Return ``None`` so the loader skips
+            # its strict coverage check (which would otherwise flag the
+            # pre-loaded ``text_encoder.*`` params as "not initialized").
+            return None
         loader = AutoWeightsLoader(self)
         return loader.load_weights(weights)
 
-    def check_inputs(
+    def _check_generation_inputs(
         self,
         prompt,
         negative_prompt,

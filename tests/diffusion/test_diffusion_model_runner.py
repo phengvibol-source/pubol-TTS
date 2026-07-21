@@ -8,10 +8,16 @@ import pytest
 import torch
 
 import vllm_omni.diffusion.worker.diffusion_model_runner as model_runner_module
+import vllm_omni.diffusion.worker.diffusion_model_runner_v2 as model_runner_v2_module
 from tests.helpers.mark import hardware_test
 from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.models.interface import StageBoundary, StagePayload
 from vllm_omni.diffusion.worker.diffusion_model_runner import DiffusionModelRunner
+from vllm_omni.diffusion.worker.diffusion_model_runner_v2 import DiffusionModelRunnerV2
+from vllm_omni.diffusion.worker.input_batch import InputBatch
 from vllm_omni.diffusion.worker.request_batch import DiffusionRequestBatch, split_diffusion_output_by_request
+from vllm_omni.diffusion.worker.utils import DiffusionRequestState
+from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
 pytestmark = [pytest.mark.diffusion]
 
@@ -67,9 +73,18 @@ class _ChunkStepPipeline:
         self.prepare_calls = 0
         self.decode_calls = 0
 
-    def prepare_encode(self, state):
-        self.prepare_calls += 1
+    def init_state(self, state):
+        return state
+
+    def check_inputs(self, state):
+        return state
+
+    def encode(self, state):
         state.prompt_embeds = torch.zeros(1, 1, 1)
+        return state
+
+    def prepare(self, state):
+        self.prepare_calls += 1
         state.latents = torch.zeros(1, 1)
         state.timesteps = torch.tensor([1.0, 0.0])
         state.step_index = 0
@@ -78,16 +93,42 @@ class _ChunkStepPipeline:
         state.total_chunks = len(self._outputs)
         return state
 
-    def denoise_step(self, input_batch, states):
-        del states
+    def diffuse(self, state):
+        while not state.denoise_completed:
+            state.step_index += 1
+        return state
+
+    def pack_stage_state(self, state, boundary):
+        return StagePayload(
+            request_id=state.request_id,
+            boundary=boundary,
+            scalar_fields={},
+            tensor_fields={},
+            private_scalar_fields={},
+            private_tensor_fields={},
+        )
+
+    def unpack_stage_state(self, payload, state):
+        del payload
+        return state
+
+    def build_step_attention_metadata(self, input_batch):
+        del input_batch
+        return {}
+
+    def build_step_batch(self, states, *, cached_batch=None):
+        return InputBatch.make_batch(states, cached_batch=cached_batch)
+
+    def denoise_step(self, input_batch):
         return torch.ones_like(input_batch.latents)
 
     def step_scheduler(self, state, noise_pred):
         state.latents = noise_pred
         state.step_index += 1
         state.step_in_chunk += 1
+        return state
 
-    def post_decode(self, state):
+    def decode(self, state):
         output = self._outputs[self.decode_calls]
         self.decode_calls += 1
         state.chunk_index += 1
@@ -95,16 +136,15 @@ class _ChunkStepPipeline:
         state.step_in_chunk = 0
         if not state.request_denoise_completed:
             state.latents = torch.zeros(1, 1)
-        return output
+        state.extra["decoded_output"] = output
+        return state
+
+    def postprocess(self, state):
+        return state.extra["decoded_output"]
 
 
 def _make_request(skip_cache_refresh: bool = True):
-    sampling_params = SimpleNamespace(
-        generator=None,
-        seed=None,
-        generator_device=None,
-        num_inference_steps=4,
-    )
+    sampling_params = OmniDiffusionSamplingParams(num_inference_steps=4)
     return SimpleNamespace(
         request_id="req-test",
         prompt="a prompt",
@@ -126,10 +166,289 @@ def _make_request_with_params(req_id: str, sampling_params):
 
 def _fake_platform_for_peak_memory():
     return SimpleNamespace(
+        is_available=lambda: True,
         reset_peak_memory_stats=lambda: None,
         max_memory_reserved=lambda: 0,
         max_memory_allocated=lambda: 0,
     )
+
+
+class _StepParallelConfig:
+    use_hsdp = False
+
+
+class _StepRunnerConfig:
+    cache_backend = None
+    enable_cache_dit_summary = True
+    parallel_config = _StepParallelConfig()
+    streaming_output = True
+    step_execution = True
+    cfg_kv_collect_func = None
+
+
+class _NoopKVTransferManager:
+    def receive_multi_kv_cache_distributed(self, req, cfg_kv_collect_func=None, target_device=None):
+        del req, cfg_kv_collect_func, target_device
+
+
+class _FakeStageConnector:
+    def __init__(self):
+        self.data = None
+
+    def put(self, from_stage, to_stage, key, data):
+        del from_stage, to_stage, key
+        assert isinstance(data, list)
+        assert all(isinstance(tensor, torch.Tensor) for tensor in data)
+        self.data = data
+        return True, sum(tensor.numel() * tensor.element_size() for tensor in data), {"fake": True}
+
+    def get(self, from_stage, to_stage, key, metadata=None):
+        del from_stage, to_stage, key, metadata
+        return self.data, sum(tensor.numel() * tensor.element_size() for tensor in self.data)
+
+
+class _EncodeOnlyPipeline(_ChunkStepPipeline):
+    def __init__(self):
+        super().__init__([])
+        self.encode_calls = 0
+
+    def encode(self, state):
+        self.encode_calls += 1
+        state.prompt_embeds = torch.ones(1, 2, 3)
+        return state
+
+    def pack_stage_state(self, state, boundary):
+        return StagePayload(
+            request_id=state.request_id,
+            boundary=boundary,
+            scalar_fields={},
+            tensor_fields={"prompt_embeds": state.prompt_embeds},
+            private_scalar_fields={},
+            private_tensor_fields={},
+        )
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_typed_stage_payload_wire_round_trip():
+    payload = StagePayload(
+        request_id="req-wire",
+        boundary=StageBoundary.ENCODE_TO_DIT,
+        scalar_fields={"do_true_cfg": True},
+        tensor_fields={"prompt_embeds": torch.ones(1, 2, 3)},
+        private_scalar_fields={"output_type": "latent"},
+        private_tensor_fields={"mask": torch.zeros(1)},
+    )
+
+    wire = DiffusionModelRunner._stage_payload_to_wire(payload)
+    restored = DiffusionModelRunner._stage_payload_from_wire(wire)
+
+    assert restored.request_id == payload.request_id
+    assert restored.boundary == StageBoundary.ENCODE_TO_DIT
+    assert restored.payload_version == 1
+    assert restored.scalar_fields == {"do_true_cfg": True}
+    assert torch.equal(restored.tensor_fields["prompt_embeds"], payload.tensor_fields["prompt_embeds"])
+    assert torch.equal(restored.private_tensor_fields["mask"], payload.private_tensor_fields["mask"])
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_typed_stage_payload_connector_round_trip_uses_tensor_list():
+    connector = _FakeStageConnector()
+    runner = object.__new__(DiffusionModelRunner)
+    runner.device = torch.device("cpu")
+    runner.kv_transfer_manager = SimpleNamespace(
+        connector=connector,
+        config=SimpleNamespace(from_stage="0", to_stage="1"),
+    )
+    payload = StagePayload(
+        request_id="req-nixl",
+        boundary=StageBoundary.ENCODE_TO_DIT,
+        scalar_fields={"do_true_cfg": True},
+        tensor_fields={"prompt_embeds": torch.ones(1, 2, 3)},
+        private_scalar_fields={"output_type": "latent"},
+        private_tensor_fields={"mask": torch.zeros(1)},
+    )
+
+    custom_output = runner._send_typed_stage_payload(payload)
+    restored = runner._recv_typed_stage_payload(payload.request_id, custom_output)
+
+    assert restored is not None
+    assert restored.boundary == StageBoundary.ENCODE_TO_DIT
+    assert restored.scalar_fields == payload.scalar_fields
+    assert restored.private_scalar_fields == payload.private_scalar_fields
+    assert torch.equal(restored.tensor_fields["prompt_embeds"], payload.tensor_fields["prompt_embeds"])
+    assert torch.equal(restored.private_tensor_fields["mask"], payload.private_tensor_fields["mask"])
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_runner_v2_encode_only_stage_packs_without_prepare():
+    runner = object.__new__(DiffusionModelRunnerV2)
+    runner.device = torch.device("cpu")
+    runner.pipeline = _EncodeOnlyPipeline()
+    runner.state_cache = {}
+    runner.kv_transfer_manager = SimpleNamespace(connector=None)
+    sampling = OmniDiffusionSamplingParams(num_inference_steps=2)
+    state = DiffusionRequestState(request_id="req-encode", sampling=sampling, prompt="hello")
+    runner.state_cache[state.request_id] = state
+
+    result = runner._run_encode_only_stage([state], [state.request_id])
+    output = result.get_request_output(state.request_id)
+
+    assert output is not None
+    assert output.finished
+    assert output.result is not None
+    assert "stage_payload" in output.result.custom_output
+    assert runner.pipeline.encode_calls == 1
+    assert runner.pipeline.prepare_calls == 0
+    assert state.request_id not in runner.state_cache
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_runner_v2_denoise_stage_requires_encode_payload():
+    runner = object.__new__(DiffusionModelRunnerV2)
+    runner.device = torch.device("cpu")
+    runner.pipeline = _ChunkStepPipeline([])
+    runner.state_cache = {}
+    runner.od_config = SimpleNamespace(stage_role="denoise", model_stage="dit")
+    runner._recv_typed_stage_payload = lambda request_id, prompt: None
+    sampling = OmniDiffusionSamplingParams(num_inference_steps=2)
+    state = DiffusionRequestState(request_id="req-denoise", sampling=sampling, prompt={})
+
+    with pytest.raises(ValueError, match="requires an ENCODE_TO_DIT payload"):
+        runner._prepare_batch_inputs([state], [state.request_id])
+
+    assert runner.pipeline.prepare_calls == 0
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_runner_v2_pure_denoise_emits_latents_without_decode(monkeypatch):
+    runner = object.__new__(DiffusionModelRunnerV2)
+    runner.vllm_config = object()
+    runner.device = torch.device("cpu")
+    runner.pipeline = _ChunkStepPipeline([DiffusionOutput(output="unused")])
+    runner.state_cache = {}
+    runner.od_config = SimpleNamespace(
+        stage_role="denoise",
+        model_stage="denoise",
+        cache_backend=None,
+        parallel_config=_StepParallelConfig(),
+        streaming_output=False,
+        cfg_kv_collect_func=None,
+    )
+    runner.kv_transfer_manager = _NoopKVTransferManager()
+    runner._recv_typed_stage_payload = lambda request_id, prompt: StagePayload(
+        request_id=request_id,
+        boundary=StageBoundary.ENCODE_TO_DIT,
+        scalar_fields={},
+        tensor_fields={},
+        private_scalar_fields={},
+        private_tensor_fields={},
+    )
+    sent_boundaries = []
+
+    def _send_payload(payload):
+        sent_boundaries.append(payload.boundary)
+        return {"stage_payload": DiffusionModelRunner._stage_payload_to_wire(payload)}
+
+    runner._send_typed_stage_payload = _send_payload
+    req = _make_request(skip_cache_refresh=True)
+    req.request_id = "req-denoise"
+    monkeypatch.setattr(model_runner_v2_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_v2_module, "current_omni_platform", _fake_platform_for_peak_memory())
+    scheduler_output = SimpleNamespace(
+        finished_req_ids=set(),
+        scheduled_new_reqs=[SimpleNamespace(request_id=req.request_id, req=req)],
+        scheduled_cached_reqs=SimpleNamespace(request_ids=[]),
+    )
+
+    first = runner.execute_stepwise(scheduler_output)
+    assert first.get_request_output(req.request_id).result is None
+
+    scheduler_output = SimpleNamespace(
+        finished_req_ids=set(),
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(request_ids=[req.request_id]),
+    )
+    second = runner.execute_stepwise(scheduler_output)
+    output = second.get_request_output(req.request_id)
+
+    assert output.finished
+    assert output.result is not None
+    assert output.result.output is None
+    assert sent_boundaries == [StageBoundary.DIT_TO_DECODE]
+    assert runner.pipeline.decode_calls == 0
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_runner_v2_decode_only_validates_and_consumes_latent_payload():
+    runner = object.__new__(DiffusionModelRunnerV2)
+    runner.device = torch.device("cpu")
+    final_result = DiffusionOutput(output="video")
+    runner.pipeline = _ChunkStepPipeline([final_result])
+    runner.state_cache = {}
+    sampling = OmniDiffusionSamplingParams(num_inference_steps=2)
+    state = DiffusionRequestState(request_id="req-decode", sampling=sampling, prompt={})
+    runner.state_cache[state.request_id] = state
+
+    wrong_payload = StagePayload(
+        request_id=state.request_id,
+        boundary=StageBoundary.ENCODE_TO_DIT,
+        scalar_fields={},
+        tensor_fields={},
+        private_scalar_fields={},
+        private_tensor_fields={},
+    )
+    runner._recv_typed_stage_payload = lambda request_id, prompt: wrong_payload
+    with pytest.raises(ValueError, match="expected 'dit_to_decode'"):
+        runner._run_decode_only_stage([state], [state.request_id])
+
+    latent_payload = StagePayload(
+        request_id=state.request_id,
+        boundary=StageBoundary.DIT_TO_DECODE,
+        scalar_fields={},
+        tensor_fields={"latents": torch.ones(1, 1)},
+        private_scalar_fields={},
+        private_tensor_fields={},
+    )
+    runner._recv_typed_stage_payload = lambda request_id, prompt: latent_payload
+    output = runner._run_decode_only_stage([state], [state.request_id]).get_request_output(state.request_id)
+
+    assert output.finished
+    assert output.result == final_result
+    assert runner.pipeline.decode_calls == 1
+    assert state.request_id not in runner.state_cache
+
+
+@pytest.mark.core_model
+@pytest.mark.cpu
+def test_diffusion_output_moves_custom_output_tensors_to_cpu():
+    class TrackingTensor(torch.Tensor):
+        cpu_called = False
+
+        @staticmethod
+        def __new__(cls):
+            return torch.Tensor._make_subclass(cls, torch.ones(1), False)
+
+        def detach(self):
+            return self
+
+        def cpu(self):
+            type(self).cpu_called = True
+            return torch.ones(1)
+
+    output = DiffusionOutput(
+        custom_output={"stage_payload": {"tensor_fields": {"prompt_embeds": TrackingTensor()}}},
+        to_cpu=True,
+    )
+
+    prompt_embeds = output.custom_output["stage_payload"]["tensor_fields"]["prompt_embeds"]
+    assert TrackingTensor.cpu_called
+    assert prompt_embeds.device.type == "cpu"
 
 
 def _make_runner(cache_backend, cache_backend_name: str, enable_cache_dit_summary: bool = True):
@@ -195,24 +514,31 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
         DiffusionOutput(output="chunk-0", finished=False, chunk_index=0, total_chunks=2),
         DiffusionOutput(output="chunk-1", finished=True, chunk_index=1, total_chunks=2),
     ]
-    runner = _make_runner(cache_backend=None, cache_backend_name=None)
+    runner = object.__new__(DiffusionModelRunnerV2)
+    runner.vllm_config = object()
+    runner.device = torch.device("cpu")
     runner.pipeline = _ChunkStepPipeline(chunks)
-    runner.od_config.streaming_output = True
-    runner.od_config.step_execution = True
+    runner.cache_backend = None
+    runner.offload_backend = None
+    runner.state_cache = {}
+    runner.prompt_embed_cache = None
+    runner.od_config = _StepRunnerConfig()
+    runner.kv_transfer_manager = _NoopKVTransferManager()
+    runner._kv_prefetch_enabled = False
     req = _make_request(skip_cache_refresh=True)
     req.request_id = "req"
 
-    monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
-    monkeypatch.setattr(model_runner_module.current_omni_platform, "reset_peak_memory_stats", lambda: None)
-    monkeypatch.setattr(model_runner_module.current_omni_platform, "max_memory_reserved", lambda: 0)
-    monkeypatch.setattr(model_runner_module.current_omni_platform, "max_memory_allocated", lambda: 0)
+    fake_platform = _fake_platform_for_peak_memory()
+    monkeypatch.setattr(model_runner_v2_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", fake_platform)
+    monkeypatch.setattr(model_runner_v2_module, "current_omni_platform", fake_platform)
     scheduler_output = SimpleNamespace(
         finished_req_ids=set(),
         scheduled_new_reqs=[SimpleNamespace(request_id="req", req=req)],
         scheduled_cached_reqs=SimpleNamespace(request_ids=[]),
     )
 
-    first = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+    first = DiffusionModelRunnerV2.execute_stepwise(runner, scheduler_output)
     assert first.get_request_output("req").result is None
 
     scheduler_output = SimpleNamespace(
@@ -220,12 +546,12 @@ def test_execute_stepwise_streaming_returns_chunks_at_boundaries(monkeypatch):
         scheduled_new_reqs=[],
         scheduled_cached_reqs=SimpleNamespace(request_ids=["req"]),
     )
-    second = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+    second = DiffusionModelRunnerV2.execute_stepwise(runner, scheduler_output)
     assert second.get_request_output("req").result == chunks[0]
     assert second.get_request_output("req").finished is False
 
-    DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
-    fourth = DiffusionModelRunner.execute_stepwise(runner, scheduler_output)
+    DiffusionModelRunnerV2.execute_stepwise(runner, scheduler_output)
+    fourth = DiffusionModelRunnerV2.execute_stepwise(runner, scheduler_output)
     assert fourth.get_request_output("req").result == chunks[1]
     assert fourth.get_request_output("req").finished is True
 
@@ -291,6 +617,7 @@ def test_execute_model_passes_single_request_batch_to_non_admission_pipeline(mon
     req = _make_request(skip_cache_refresh=True)
 
     monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
 
     output = DiffusionModelRunner.execute_model(runner, req)
 
@@ -307,6 +634,7 @@ def test_execute_model_accepts_bare_diffusion_output_from_single_request_pipelin
     req = _make_request(skip_cache_refresh=True)
 
     monkeypatch.setattr(model_runner_module, "set_forward_context", _noop_forward_context)
+    monkeypatch.setattr(model_runner_module, "current_omni_platform", _fake_platform_for_peak_memory())
 
     output = DiffusionModelRunner.execute_model(runner, req)
 

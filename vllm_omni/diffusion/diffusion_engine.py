@@ -20,6 +20,7 @@ from vllm.logger import init_logger
 from vllm.utils.import_utils import resolve_obj_by_qualname
 from vllm.v1.engine.exceptions import EngineDeadError
 
+from vllm_omni.config.stage_config import DiffusionStageRole, resolve_diffusion_stage_role
 from vllm_omni.diffusion.data import (
     DiffusionOutput,
     DiffusionRequestAbortedError,
@@ -289,8 +290,16 @@ class DiffusionEngine:
         logger.debug("Generation completed successfully.")
 
         if output.output is None:
-            logger.warning("Output is None, returning empty OmniRequestOutput")
-            return format_empty_diffusion_outputs(request, finished=output.finished)
+            # Encode-only stages carry forward prompt embeddings in custom_output
+            # even though they do not emit images.
+            custom_output = output.custom_output or {}
+            if not custom_output:
+                logger.warning("Output is None, returning empty OmniRequestOutput")
+            return format_empty_diffusion_outputs(
+                request,
+                finished=output.finished,
+                custom_output=custom_output,
+            )
 
         # When CPU offload is enabled, move output to CPU before
         # post-processing to avoid device OOM — model weights may still
@@ -763,6 +772,18 @@ class DiffusionEngine:
 
     def _dummy_run(self):
         """A dummy run to warm up the model."""
+        stage_role = resolve_diffusion_stage_role(
+            getattr(self.od_config, "stage_role", None),
+            getattr(self.od_config, "model_stage", None),
+        )
+        if stage_role in (
+            DiffusionStageRole.DENOISE,
+            DiffusionStageRole.DENOISE_DECODE,
+            DiffusionStageRole.DECODE,
+        ):
+            logger.info("Skipping dummy warmup run for diffusion stage role %s", stage_role.value)
+            return
+
         num_inference_steps = 1
         height = 512
         width = 512
