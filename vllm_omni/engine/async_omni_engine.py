@@ -26,7 +26,7 @@ from vllm.logger import init_logger
 from vllm.v1.engine import EngineCoreRequest
 from vllm.v1.engine.input_processor import InputProcessor
 
-from vllm_omni.config.resolver import OmniConfigResolveRequest, resolve_omni_config
+from vllm_omni.config.resolver import resolve_omni_config
 from vllm_omni.diffusion.data import parse_attention_config
 from vllm_omni.engine import OmniEngineCoreRequest
 from vllm_omni.engine.messages import (
@@ -886,14 +886,12 @@ class AsyncOmniEngine:
             deploy_config_path = stage_configs_path
 
         resolved = resolve_omni_config(
-            OmniConfigResolveRequest(
-                model=model,
-                trust_remote_code=trust_remote_code,
-                cli_overrides=kwargs,
-                deploy_config_path=deploy_config_path,
-                stage_overrides=stage_overrides_json,
-                strategy_config_path=strategy_config_path,
-            )
+            model,
+            trust_remote_code=trust_remote_code,
+            cli_overrides=kwargs,
+            deploy_config_path=deploy_config_path,
+            stage_overrides=stage_overrides_json,
+            strategy_config_path=strategy_config_path,
         )
         config_path = resolved.config_path
         stage_configs = list(resolved.stage_configs)

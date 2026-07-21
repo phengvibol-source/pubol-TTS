@@ -367,10 +367,9 @@ def test_resolve_stage_configs_injects_additional_config_into_diffusion_stage(mo
 
     assert not hasattr(stage_configs[0].engine_args, "additional_config")
     assert stage_configs[1].engine_args.additional_config == {"torchair_graph_config": {"enabled": True}}
-    request = resolve_config.call_args.args[0]
-    assert request.deploy_config_path == "dummy.yaml"
-    assert "stage_configs_path" not in request.cli_overrides
-    assert not hasattr(request, "legacy_stage_configs_path")
+    assert resolve_config.call_args.args == ("dummy-model",)
+    assert resolve_config.call_args.kwargs["deploy_config_path"] == "dummy.yaml"
+    assert "stage_configs_path" not in resolve_config.call_args.kwargs["cli_overrides"]
 
 
 def test_default_stage_config_includes_quantization_config():
