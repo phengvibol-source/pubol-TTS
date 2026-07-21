@@ -10,7 +10,6 @@ from pytest_mock import MockerFixture
 from vllm.sampling_params import RequestOutputKind, SamplingParams
 
 from vllm_omni.config.resolver import (
-    OmniConfigResolveRequest,
     _convert_dataclasses_to_dict,
     _filter_dict_like_object,
     resolve_omni_config,
@@ -293,10 +292,8 @@ class TestResolveOmniConfig:
         )
         kwargs = {"dtype": torch.float32}
         resolved = resolve_omni_config(
-            OmniConfigResolveRequest(
-                model="black-forest-labs/FLUX.2-klein-4B",
-                cli_overrides=kwargs,
-            )
+            "black-forest-labs/FLUX.2-klein-4B",
+            cli_overrides=kwargs,
         )
         assert resolved.config_path is None
         assert len(resolved.stage_configs) == 1
@@ -331,14 +328,12 @@ class TestResolveOmniConfig:
         )
 
         resolved = resolve_omni_config(
-            OmniConfigResolveRequest(
-                model="dummy-model",
-                trust_remote_code=True,
-                deploy_config_path="deploy.yaml",
-                cli_overrides={"dtype": "bfloat16"},
-                stage_overrides={"1": {"tensor_parallel_size": 2}},
-                strategy_config_path="strategy.yaml",
-            )
+            "dummy-model",
+            trust_remote_code=True,
+            deploy_config_path="deploy.yaml",
+            cli_overrides={"dtype": "bfloat16"},
+            stage_overrides={"1": {"tensor_parallel_size": 2}},
+            strategy_config_path="strategy.yaml",
         )
 
         expected_overrides = {

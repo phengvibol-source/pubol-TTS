@@ -789,7 +789,7 @@ def run_headless(args: TrackingNamespace) -> None:
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.version import __version__ as VLLM_VERSION
 
-    from vllm_omni.config.resolver import OmniConfigResolveRequest, resolve_omni_config
+    from vllm_omni.config.resolver import resolve_omni_config
     from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
     from vllm_omni.engine.stage_engine_startup import (
         get_headless_replica_devices,
@@ -853,14 +853,12 @@ def run_headless(args: TrackingNamespace) -> None:
         )
 
     resolved = resolve_omni_config(
-        OmniConfigResolveRequest(
-            model=model,
-            trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
-            cli_overrides=args_dict,
-            deploy_config_path=deploy_config_path,
-            stage_overrides=args_dict.get("stage_overrides"),
-            strategy_config_path=args_dict.get("strategy_config"),
-        )
+        model,
+        trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
+        cli_overrides=args_dict,
+        deploy_config_path=deploy_config_path,
+        stage_overrides=args_dict.get("stage_overrides"),
+        strategy_config_path=args_dict.get("strategy_config"),
     )
     config_path = resolved.config_path
     stage_configs = list(resolved.stage_configs)
