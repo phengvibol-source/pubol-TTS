@@ -654,8 +654,8 @@ async def build_async_omni_from_stage_config(
         EngineClient instance (AsyncOmni) ready for use
 
     Note:
-        Stage configurations are loaded from args.stage_configs_path if provided,
-        otherwise from the model's default configuration.
+        Stage configurations are resolved from the model registry and optional
+        deploy config. ``stage_configs_path`` is a deprecated deploy-config alias.
     """
 
     if disable_frontend_multiprocessing:
