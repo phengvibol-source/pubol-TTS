@@ -23,6 +23,10 @@ from vllm_omni.config.omni_config import (
     VllmOmniOrchestratorConfig,
 )
 from vllm_omni.config.pipeline_registry import register_pipeline
+from vllm_omni.config.resolver import (
+    OmniConfigResolution,
+    resolve_omni_config,
+)
 from vllm_omni.config.stage_config import (
     PIPELINE_WIDE_ENGINE_FIELDS,
     DeployConfig,
@@ -53,6 +57,8 @@ __all__ = [
     "VllmOmniGenerationStageConfig",
     "VllmOmniDiffusionStageConfig",
     "StageConfigType",
+    "OmniConfigResolution",
+    "resolve_omni_config",
     # Structured Omni sub-configs.
     "OmniStageCacheConfig",
     "OmniStageConnectorConfig",

@@ -6,13 +6,25 @@ import argparse
 from types import SimpleNamespace
 
 import pytest
+from omegaconf import OmegaConf
 from pytest_mock import MockerFixture
+from transformers import Qwen3OmniMoeConfig
 
+import vllm_omni.config.resolver as resolver_module
+import vllm_omni.engine.async_omni_engine as async_engine_module
+from tests.helpers.stage_config import get_deploy_config_path
+from vllm_omni.config.config_factory import StageConfigFactory
+from vllm_omni.config.resolver import OmniConfigResolution, _parse_stage_overrides
+from vllm_omni.engine.async_omni_engine import AsyncOmniEngine
 from vllm_omni.entrypoints.cli.serve import OmniServeCommand, run_headless
-from vllm_omni.entrypoints.utils import parse_stage_overrides
+from vllm_omni.model_executor.models.qwen3_omni.pipeline import QWEN3_OMNI_PIPELINE
 from vllm_omni.utils.tracking_parser import TrackingArgumentParser, TrackingNamespace
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
+
+
+def _resolved(*stages: SimpleNamespace) -> OmniConfigResolution:
+    return OmniConfigResolution(config_path="/fake/stages.yaml", stage_configs=tuple(stages))
 
 
 def test_serve_parser_accepts_no_async_chunk_and_marks_it_explicit() -> None:
@@ -46,7 +58,7 @@ def test_serve_parser_accepts_strategy_config() -> None:
     assert args.get_explicit_kwargs_dict()["strategy_config"] == "/tmp/strategy.yaml"
 
 
-def _make_headless_args(**kwargs) -> TrackingNamespace:
+def _make_headless_args(*, explicit_keys: frozenset[str] | None = None, **kwargs) -> TrackingNamespace:
     defaults = {
         "model": "fake-model",
         "stage_id": 0,
@@ -67,7 +79,7 @@ def _make_headless_args(**kwargs) -> TrackingNamespace:
     ns = argparse.Namespace(**ns_kwargs)
     return TrackingNamespace(
         unfiltered_ns=ns,
-        explicit_keys=frozenset(ns.__dict__.keys()),
+        explicit_keys=frozenset(ns.__dict__.keys()) if explicit_keys is None else explicit_keys,
     )
 
 
@@ -102,26 +114,26 @@ def test_run_headless_rejects_non_multiprocess_worker_backend() -> None:
 
 def test_parse_stage_overrides_valid_json() -> None:
     """A valid JSON string is parsed into the nested per-stage dict."""
-    parsed = parse_stage_overrides('{"0": {"devices": "0,1"}, "1": {"devices": "2"}}')
+    parsed = _parse_stage_overrides('{"0": {"devices": "0,1"}, "1": {"devices": "2"}}')
     assert parsed == {"0": {"devices": "0,1"}, "1": {"devices": "2"}}
 
 
 def test_parse_stage_overrides_none_and_empty_return_none() -> None:
     """No overrides (None / empty string) resolve to ``None``."""
-    assert parse_stage_overrides(None) is None
-    assert parse_stage_overrides("") is None
+    assert _parse_stage_overrides(None) is None
+    assert _parse_stage_overrides("") is None
 
 
 def test_parse_stage_overrides_empty_dict_returns_none() -> None:
     """An empty dict is falsy and must resolve to ``None``, locking in parity
     with the original standard-path ``if stage_overrides_json:`` falsy check."""
-    assert parse_stage_overrides({}) is None
+    assert _parse_stage_overrides({}) is None
 
 
 def test_parse_stage_overrides_passes_through_non_str() -> None:
     """An already-parsed mapping is returned unchanged (identity)."""
     overrides = {"0": {"devices": "0"}}
-    assert parse_stage_overrides(overrides) is overrides
+    assert _parse_stage_overrides(overrides) is overrides
 
 
 def test_parse_stage_overrides_invalid_json_raises() -> None:
@@ -130,7 +142,7 @@ def test_parse_stage_overrides_invalid_json_raises() -> None:
     ``Got: <repr>`` suffix echoing the raw input."""
     bad = "{not valid json}"
     with pytest.raises(ValueError) as excinfo:
-        parse_stage_overrides(bad)
+        _parse_stage_overrides(bad)
     message = str(excinfo.value)
     assert message.startswith("--stage-overrides is not valid JSON:")
     assert f"Got: {bad!r}" in message
@@ -138,19 +150,18 @@ def test_parse_stage_overrides_invalid_json_raises() -> None:
 
 def test_run_headless_parses_and_forwards_stage_overrides(mocker: MockerFixture) -> None:
     """Regression: the headless path must parse ``--stage-overrides`` (a JSON
-    string) and forward the parsed dict to ``load_and_resolve_stage_configs``,
-    mirroring the standard engine path. Previously it was dropped entirely,
-    silently producing a different per-stage device layout."""
+    string) through the same resolver inputs as the standard engine path."""
     captured: dict = {}
 
-    def _fake_resolve(*args, **kwargs):
-        captured.update(kwargs)
+    def _fake_resolve(model, **kwargs):
+        captured["model"] = model
+        captured["kwargs"] = kwargs
         # Return a stage that does NOT match stage_id=0 so run_headless stops
         # right after the resolver call (we only care about how it was called).
-        return ("/fake/stages.yaml", [SimpleNamespace(stage_id=99)], None)
+        return _resolved(SimpleNamespace(stage_id=99))
 
     mocker.patch(
-        "vllm_omni.entrypoints.utils.load_and_resolve_stage_configs",
+        "vllm_omni.config.resolver.resolve_omni_config",
         side_effect=_fake_resolve,
     )
 
@@ -162,20 +173,172 @@ def test_run_headless_parses_and_forwards_stage_overrides(mocker: MockerFixture)
     with pytest.raises(ValueError, match="No stage config found for stage_id=0"):
         run_headless(args)
 
-    assert captured["stage_overrides"] == {"0": {"devices": "0,1"}, "1": {"devices": "2"}}
-    assert captured["strategy_config_path"] == "/tmp/strategy.yaml"
+    assert captured["kwargs"]["stage_overrides"] == '{"0": {"devices": "0,1"}, "1": {"devices": "2"}}'
+    assert captured["kwargs"]["strategy_config_path"] == "/tmp/strategy.yaml"
 
 
-def test_run_headless_invalid_stage_overrides_raises(mocker: MockerFixture) -> None:
+def test_run_headless_invalid_stage_overrides_raises() -> None:
     """Invalid ``--stage-overrides`` JSON in headless mode fails fast with the
     shared ValueError instead of being silently ignored."""
-    mocker.patch(
-        "vllm_omni.entrypoints.utils.load_and_resolve_stage_configs",
-        return_value=("/fake/stages.yaml", [SimpleNamespace(stage_id=0)], None),
-    )
-
     args = _make_headless_args(stage_id=0, stage_overrides="{not valid json}")
     with pytest.raises(ValueError, match="--stage-overrides is not valid JSON"):
+        run_headless(args)
+
+
+def test_run_headless_maps_stage_configs_path_to_deploy_config(mocker: MockerFixture) -> None:
+    captured: dict = {}
+
+    def _fake_resolve(model, **kwargs):
+        captured["model"] = model
+        captured["kwargs"] = kwargs
+        return _resolved(SimpleNamespace(stage_id=99))
+
+    mocker.patch(
+        "vllm_omni.config.resolver.resolve_omni_config",
+        side_effect=_fake_resolve,
+    )
+
+    with pytest.raises(ValueError, match="No stage config found for stage_id=0"):
+        run_headless(_make_headless_args(stage_configs_path="deploy.yaml"))
+
+    assert captured["kwargs"]["deploy_config_path"] == "deploy.yaml"
+    assert "stage_configs_path" not in captured["kwargs"]["cli_overrides"]
+
+
+def test_standard_and_headless_alias_resolve_identical_effective_config(tmp_path, mocker: MockerFixture) -> None:
+    """Both startup paths must resolve every field from one promoted deploy path."""
+    deploy_path = get_deploy_config_path("qwen3_omni_moe.yaml")
+    strategy_path = tmp_path / "strategy.yaml"
+    strategy_path.write_text(
+        "\n".join(
+            [
+                "strategies:",
+                "  talker:",
+                "    - axis: stage_replica",
+                "      size: 2",
+                "      routing: round_robin",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    hf_config = Qwen3OmniMoeConfig(enable_audio_output=True)
+    mocker.patch.object(StageConfigFactory, "try_infer_model_type", return_value="qwen3_omni_moe")
+    mocker.patch.object(StageConfigFactory, "get_hf_config", return_value=hf_config)
+
+    factory_paths: dict[str, list[str | None]] = {"structured": [], "legacy": []}
+    create_structured = StageConfigFactory.create_from_model
+    create_legacy = StageConfigFactory.create_legacy_stage_configs_from_model
+
+    def _record_create_structured(*args, **kwargs):
+        factory_paths["structured"].append(kwargs.get("deploy_config_path"))
+        return create_structured(*args, **kwargs)
+
+    def _record_create_legacy(*args, **kwargs):
+        factory_paths["legacy"].append(kwargs.get("deploy_config_path"))
+        return create_legacy(*args, **kwargs)
+
+    mocker.patch.object(StageConfigFactory, "create_from_model", side_effect=_record_create_structured)
+    mocker.patch.object(
+        StageConfigFactory,
+        "create_legacy_stage_configs_from_model",
+        side_effect=_record_create_legacy,
+    )
+
+    resolutions: list[OmniConfigResolution] = []
+    resolve = resolver_module.resolve_omni_config
+
+    def _record_resolve(*args, **kwargs):
+        resolved = resolve(*args, **kwargs)
+        resolutions.append(resolved)
+        return resolved
+
+    mocker.patch.object(async_engine_module, "resolve_omni_config", side_effect=_record_resolve)
+    mocker.patch.object(resolver_module, "resolve_omni_config", side_effect=_record_resolve)
+
+    mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
+    mocker.patch(
+        "vllm_omni.engine.stage_engine_startup.get_headless_replica_devices",
+        return_value=[None],
+    )
+    mocker.patch(
+        "vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model",
+        return_value=None,
+    )
+    mocker.patch(
+        "vllm_omni.distributed.omni_connectors.utils.initialization.resolve_omni_kv_config_for_stage",
+        return_value=(None, None, None),
+    )
+    mocker.patch("vllm_omni.engine.stage_init_utils.get_stage_connector_spec", return_value={})
+    mocker.patch("vllm_omni.engine.stage_init_utils.build_engine_args_dict", return_value={})
+    mocker.patch(
+        "vllm_omni.engine.stage_init_utils.build_vllm_config",
+        return_value=(SimpleNamespace(parallel_config=SimpleNamespace(node_rank_within_dp=0)), object),
+    )
+    launch_headless = mocker.patch("vllm_omni.engine.stage_engine_startup.launch_headless_llm_replicas")
+    mocker.patch("signal.signal")
+
+    engine = AsyncOmniEngine.__new__(AsyncOmniEngine)
+    engine._omni_lb_policy = "random"
+    standard_path, standard_stages = engine._resolve_stage_configs(
+        "Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        {
+            "stage_configs_path": deploy_path,
+            "strategy_config": str(strategy_path),
+        },
+        trust_remote_code=False,
+    )
+
+    run_headless(
+        _make_headless_args(
+            explicit_keys=frozenset({"stage_configs_path", "strategy_config"}),
+            model="Qwen/Qwen3-Omni-30B-A3B-Instruct",
+            stage_id=0,
+            stage_configs_path=deploy_path,
+            strategy_config=str(strategy_path),
+        )
+    )
+
+    assert len(resolutions) == 2
+    standard_resolution, headless_resolution = resolutions
+
+    def _stage_snapshot(resolution: OmniConfigResolution) -> list[dict]:
+        return [OmegaConf.to_container(stage, resolve=True) for stage in resolution.stage_configs]
+
+    assert standard_path == deploy_path
+    assert standard_path == headless_resolution.config_path
+    assert _stage_snapshot(standard_resolution) == _stage_snapshot(headless_resolution)
+    assert [OmegaConf.to_container(stage, resolve=True) for stage in standard_stages] == _stage_snapshot(
+        headless_resolution
+    )
+    assert standard_resolution.omni_lb_policy == headless_resolution.omni_lb_policy == "round-robin"
+    assert (
+        standard_resolution.endpoint_restrictions
+        == headless_resolution.endpoint_restrictions
+        == QWEN3_OMNI_PIPELINE.endpoint_restrictions
+    )
+    assert [stage.engine_args.model_stage for stage in standard_resolution.stage_configs] == [
+        "thinker",
+        "talker",
+        "code2wav",
+    ]
+    assert standard_resolution.stage_configs[1].runtime.num_replicas == 2
+    assert engine._omni_lb_policy == "round-robin"
+    launch_headless.assert_called_once()
+    assert launch_headless.call_args.kwargs["stage_id"] == 0
+    assert launch_headless.call_args.kwargs["stage_config"] is headless_resolution.stage_by_id(0)
+    assert factory_paths == {
+        "structured": [deploy_path, deploy_path],
+        "legacy": [deploy_path, deploy_path],
+    }
+
+
+def test_run_headless_rejects_both_config_path_flags() -> None:
+    args = _make_headless_args(
+        stage_configs_path="old-name.yaml",
+        deploy_config="deploy.yaml",
+    )
+    with pytest.raises(ValueError, match="mutually exclusive"):
         run_headless(args)
 
 
@@ -184,8 +347,8 @@ def test_run_headless_raises_when_stage_id_not_in_configs(mocker: MockerFixture)
     fails fast when the launcher's --stage-id doesn't match any entry."""
     other_stage = SimpleNamespace(stage_id=99)
     mocker.patch(
-        "vllm_omni.entrypoints.utils.load_and_resolve_stage_configs",
-        return_value=("/fake/stages.yaml", [other_stage], None),
+        "vllm_omni.config.resolver.resolve_omni_config",
+        return_value=_resolved(other_stage),
     )
 
     args = _make_headless_args(stage_id=0)
@@ -232,8 +395,8 @@ def test_run_headless_llm_registers_with_auto_assigned_replica_id(mocker: Mocker
     engine_manager = mocker.Mock()
 
     mocker.patch(
-        "vllm_omni.entrypoints.utils.load_and_resolve_stage_configs",
-        return_value=("/fake/stages.yaml", [stage_cfg], None),
+        "vllm_omni.config.resolver.resolve_omni_config",
+        return_value=_resolved(stage_cfg),
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)
@@ -308,8 +471,8 @@ def test_run_headless_llm_launches_one_manager_per_omni_dp_size_local(mocker: Mo
     manager_b = mocker.Mock()
 
     mocker.patch(
-        "vllm_omni.entrypoints.utils.load_and_resolve_stage_configs",
-        return_value=("/fake/stages.yaml", [stage_cfg], None),
+        "vllm_omni.config.resolver.resolve_omni_config",
+        return_value=_resolved(stage_cfg),
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)
@@ -367,8 +530,8 @@ def test_run_headless_diffusion_registers_and_spawns_proc(mocker: MockerFixture)
     proc.is_alive.return_value = False
 
     mocker.patch(
-        "vllm_omni.entrypoints.utils.load_and_resolve_stage_configs",
-        return_value=("/fake/stages.yaml", [stage_cfg], None),
+        "vllm_omni.config.resolver.resolve_omni_config",
+        return_value=_resolved(stage_cfg),
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)
@@ -447,8 +610,8 @@ def test_run_headless_diffusion_raises_on_nonzero_proc_exit(mocker: MockerFixtur
     proc.is_alive.return_value = False
 
     mocker.patch(
-        "vllm_omni.entrypoints.utils.load_and_resolve_stage_configs",
-        return_value=("/fake/stages.yaml", [stage_cfg], None),
+        "vllm_omni.config.resolver.resolve_omni_config",
+        return_value=_resolved(stage_cfg),
     )
     mocker.patch("vllm_omni.engine.stage_init_utils.prepare_engine_environment")
     mocker.patch("vllm_omni.engine.stage_init_utils.load_omni_transfer_config_for_model", return_value=None)

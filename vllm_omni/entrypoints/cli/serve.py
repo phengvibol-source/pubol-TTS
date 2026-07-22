@@ -147,7 +147,7 @@ class OmniServeCommand(CLISubcommand):
                 raise ValueError(
                     "The following CLI args are not supported under --omni: "
                     f"{', '.join(offenders)}. Configure parallelism through the "
-                    "per-stage YAML (`--deploy-config` / `--stage-configs-path`) "
+                    "per-stage YAML (`--deploy-config`) "
                     "and replica count via the per-stage `num_replicas` config field "
                     "(single-runtime) or `--omni-dp-size-local` (headless / multi-runtime)."
                 )
@@ -240,13 +240,13 @@ class OmniServeCommand(CLISubcommand):
                 "flag, when set, overrides the YAML model field."
             ),
         )
-        # TODO(@lishunyang12): deprecate once all models migrate to --deploy-config
+        # Keep the old spelling as a CLI-boundary alias during deprecation.
         omni_config_group.add_argument(
             "--stage-configs-path",
             type=str,
             default=None,
-            help="[Deprecated — will be removed in a future release] Path to a legacy "
-            "stage configs YAML (stage_args format). Prefer --deploy-config for new-format deploy YAMLs.",
+            help="[Deprecated — will be removed in a future release] Alias for "
+            "--deploy-config. Legacy stage_args YAML files are no longer supported.",
         )
         omni_config_group.add_argument(
             "--deploy-config",
@@ -762,6 +762,7 @@ def run_headless(args: TrackingNamespace) -> None:
     from vllm.v1.executor.multiproc_executor import MultiprocExecutor
     from vllm.version import __version__ as VLLM_VERSION
 
+    from vllm_omni.config.resolver import resolve_omni_config
     from vllm_omni.distributed.omni_connectors.utils.initialization import resolve_omni_kv_config_for_stage
     from vllm_omni.engine.stage_engine_startup import (
         get_headless_replica_devices,
@@ -775,10 +776,6 @@ def run_headless(args: TrackingNamespace) -> None:
         inject_omni_kv_connector_config,
         load_omni_transfer_config_for_model,
         prepare_engine_environment,
-    )
-    from vllm_omni.entrypoints.utils import (
-        load_and_resolve_stage_configs,
-        parse_stage_overrides,
     )
 
     model = args.model
@@ -802,6 +799,19 @@ def run_headless(args: TrackingNamespace) -> None:
     # Filter down to a dict of things explicitly requested by the user
     args_dict = args.get_explicit_kwargs_dict()
 
+    deploy_config_path = args_dict.get("deploy_config")
+    if stage_configs_path is not None:
+        if deploy_config_path is not None:
+            raise ValueError("--stage-configs-path and --deploy-config are mutually exclusive")
+        logger.warning(
+            "--stage-configs-path is deprecated and now aliases --deploy-config; "
+            "legacy stage_args YAML files are no longer supported."
+        )
+        deploy_config_path = stage_configs_path
+    # This compatibility alias belongs to the CLI boundary and must not leak
+    # into registry/deploy merging as a per-stage engine argument.
+    args_dict.pop("stage_configs_path", None)
+
     # ``--replica-id`` is deprecated and ignored — replica ids are
     # auto-assigned by ``OmniMasterServer`` so headless processes carry
     # no knowledge of their per-replica id at launch time. Warn (don't
@@ -815,31 +825,23 @@ def run_headless(args: TrackingNamespace) -> None:
             args.replica_id,
         )
 
-    # Parse --stage-overrides (raw JSON string) exactly like the standard
-    # engine path (AsyncOmniEngine._resolve_stage_configs) so headless and
-    # standard launches resolve to the same per-stage device layout.
-    stage_overrides = parse_stage_overrides(args_dict.get("stage_overrides"))
-
-    config_path, stage_configs, _ = load_and_resolve_stage_configs(
+    resolved = resolve_omni_config(
         model,
-        stage_configs_path,
-        args_dict,
         trust_remote_code=bool(getattr(args, "trust_remote_code", False)),
-        deploy_config_path=args_dict.get("deploy_config"),
-        stage_overrides=stage_overrides,
+        cli_overrides=args_dict,
+        deploy_config_path=deploy_config_path,
+        stage_overrides=args_dict.get("stage_overrides"),
         strategy_config_path=args_dict.get("strategy_config"),
     )
+    config_path = resolved.config_path
+    stage_configs = list(resolved.stage_configs)
 
-    # Locate the stage config that matches stage_id.
-    stage_cfg = None
-    for cfg in stage_configs:
-        if cfg.stage_id == stage_id:
-            stage_cfg = cfg
-            break
-    if stage_cfg is None:
+    try:
+        stage_cfg = resolved.stage_by_id(stage_id)
+    except KeyError:
         raise ValueError(
             f"No stage config found for stage_id={stage_id}. Available stage ids: {[c.stage_id for c in stage_configs]}"
-        )
+        ) from None
 
     prepare_engine_environment()
     per_replica_devices = get_headless_replica_devices(stage_cfg, stage_id, omni_dp_size_local)
