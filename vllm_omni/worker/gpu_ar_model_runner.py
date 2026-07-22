@@ -59,31 +59,51 @@ def _to_cpu_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.to("cpu").contiguous()
 
 
-def _clone_cuda_tensor_payload(value: Any, sources: list[torch.Tensor]) -> Any:
-    """Clone CUDA tensors on the current stream before async CPU copies.
+def _accel_module(device_type: str):
+    """Return the torch accelerator submodule for a device type.
 
-    The clone protects async Omni output snapshots from CUDA graph output
+    The async Omni output path is shared between the CUDA AR runner and the NPU
+    AR runner (``vllm_omni/platforms/npu/worker/npu_ar_model_runner.py``). NPU
+    tensors report ``device.type == "npu"`` and need ``torch.npu`` stream/event
+    APIs, while CUDA uses ``torch.cuda``. Anything else falls back to
+    ``torch.cuda`` so the original GPU behavior is preserved verbatim.
+    """
+    if device_type == "npu":
+        npu = getattr(torch, "npu", None)
+        if npu is not None:
+            return npu
+    return torch.cuda
+
+
+def _clone_accel_tensor_payload(value: Any, sources: list[torch.Tensor]) -> Any:
+    """Clone accelerator tensors on the current stream before async CPU copies.
+
+    The clone protects async Omni output snapshots from CUDA/NPU graph output
     buffers that may be reused by subsequent decode steps. CPU tensors are
     cloned synchronously because they are already host-owned snapshots.
     """
     if isinstance(value, torch.Tensor):
-        if value.device.type == "cuda":
+        if value.device.type != "cpu":
             cloned = value.detach().clone()
             sources.append(cloned)
             return cloned
         return value.detach().clone()
     if isinstance(value, dict):
-        return {k: _clone_cuda_tensor_payload(v, sources) for k, v in value.items()}
+        return {k: _clone_accel_tensor_payload(v, sources) for k, v in value.items()}
     if isinstance(value, list):
-        return [_clone_cuda_tensor_payload(v, sources) for v in value]
+        return [_clone_accel_tensor_payload(v, sources) for v in value]
     if isinstance(value, tuple):
-        return tuple(_clone_cuda_tensor_payload(v, sources) for v in value)
+        return tuple(_clone_accel_tensor_payload(v, sources) for v in value)
     return value
+
+
+# Backwards-compatible alias (the helper is now device-agnostic).
+_clone_cuda_tensor_payload = _clone_accel_tensor_payload
 
 
 def _copy_tensor_payload_to_cpu(value: Any, pin_memory: bool) -> Any:
     if isinstance(value, torch.Tensor):
-        if value.device.type != "cuda":
+        if value.device.type == "cpu":
             return value
         cpu = torch.empty_like(value, device="cpu", pin_memory=pin_memory)
         cpu.copy_(value, non_blocking=True)
@@ -101,12 +121,12 @@ class _AsyncCPUPayloadSnapshot:
     def __init__(
         self,
         payload: Any,
-        ready_event: torch.cuda.Event | None,
-        cuda_sources: list[torch.Tensor],
+        ready_event: Any | None,
+        accel_sources: list[torch.Tensor],
     ) -> None:
         self.payload = payload
         self._ready_event = ready_event
-        self._cuda_sources = cuda_sources
+        self._accel_sources = accel_sources
         self._waited = False
 
     def wait(self) -> None:
@@ -114,28 +134,29 @@ class _AsyncCPUPayloadSnapshot:
             return
         if self._ready_event is not None:
             self._ready_event.synchronize()
-        self._cuda_sources.clear()
+        self._accel_sources.clear()
         self._waited = True
 
 
 def _snapshot_tensor_payload_to_cpu_async(
     value: Any,
     *,
-    copy_stream: torch.cuda.Stream,
+    copy_stream: Any,
     pin_memory: bool,
 ) -> _AsyncCPUPayloadSnapshot:
-    cuda_sources: list[torch.Tensor] = []
-    cloned = _clone_cuda_tensor_payload(value, cuda_sources)
-    if not cuda_sources:
-        return _AsyncCPUPayloadSnapshot(cloned, None, cuda_sources)
+    accel_sources: list[torch.Tensor] = []
+    cloned = _clone_accel_tensor_payload(value, accel_sources)
+    if not accel_sources:
+        return _AsyncCPUPayloadSnapshot(cloned, None, accel_sources)
 
-    source_stream = torch.cuda.current_stream()
-    ready_event = torch.cuda.Event()
-    with torch.cuda.stream(copy_stream):
+    accel = _accel_module(accel_sources[0].device.type)
+    source_stream = accel.current_stream()
+    ready_event = accel.Event()
+    with accel.stream(copy_stream):
         copy_stream.wait_stream(source_stream)
         cpu_payload = _copy_tensor_payload_to_cpu(cloned, pin_memory)
         ready_event.record(copy_stream)
-    return _AsyncCPUPayloadSnapshot(cpu_payload, ready_event, cuda_sources)
+    return _AsyncCPUPayloadSnapshot(cpu_payload, ready_event, accel_sources)
 
 
 class _OmniOutputTensorSnapshot(NamedTuple):
@@ -177,8 +198,10 @@ class OmniAsyncGPUModelRunnerOutput(AsyncGPUModelRunnerOutput):
         self._routed_experts = routed_experts
         self._has_fault: torch.Tensor | None = None
 
-        default_stream = torch.cuda.current_stream()
-        with torch.cuda.stream(async_output_copy_stream):
+        stream_device = getattr(async_output_copy_stream, "device", None)
+        accel = _accel_module(stream_device.type if stream_device is not None else "cuda")
+        default_stream = accel.current_stream()
+        with accel.stream(async_output_copy_stream):
             async_output_copy_stream.wait_stream(default_stream)
             # Keep sampled-token feedback identical to upstream async
             # scheduling. This tensor drives the next decode step, so avoid
@@ -212,7 +235,8 @@ class OmniAsyncGPUModelRunnerOutput(AsyncGPUModelRunnerOutput):
     def _build_output_in_background(self) -> None:
         try:
             if self._cuda_device is not None:
-                torch.cuda.set_device(self._cuda_device)
+                device = torch.device(self._cuda_device)
+                _accel_module(device.type).set_device(device)
             self._build_model_runner_output_once()
         except BaseException as exc:  # noqa: BLE001 - re-raised by get_output().
             self._background_exception = exc
@@ -1662,10 +1686,10 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
             )
         return True
 
-    def _get_or_create_omni_payload_copy_stream(self) -> torch.cuda.Stream:
+    def _get_or_create_omni_payload_copy_stream(self) -> Any:
         stream = getattr(self, "_omni_payload_copy_stream", None)
         if stream is None:
-            stream = torch.cuda.Stream()
+            stream = _accel_module(self.device.type).Stream()
             self._omni_payload_copy_stream = stream
         return stream
 

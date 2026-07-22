@@ -46,6 +46,16 @@ from vllm_omni.distributed.omni_connectors.kv_transfer_manager import OmniKVTran
 from vllm_omni.outputs import OmniModelRunnerOutput
 from vllm_omni.platforms.npu.worker.npu_model_runner import OmniNPUModelRunner
 from vllm_omni.utils.mm_outputs import build_mm_cpu, partition_payload_list, to_payload_element
+
+# Reuse the CUDA AR runner's async Omni output infrastructure (PR #4476). The
+# helpers below were made device-agnostic in gpu_ar_model_runner so the NPU
+# runner can share them verbatim instead of duplicating the snapshot / deferred
+# background-builder machinery.
+from vllm_omni.worker.gpu_ar_model_runner import (
+    GPUARModelRunner,
+    OmniAsyncGPUModelRunnerOutput,
+    _OmniOutputTensorSnapshot,  # noqa: F401  (re-exported for parity/tests)
+)
 from vllm_omni.worker.sampling_utils import sanitize_min_tokens_stop_ids
 
 
@@ -328,6 +338,29 @@ class NPUARModelRunner(OmniNPUModelRunner):
         if isinstance(value, str):
             return value.lower() in ("1", "true", "yes", "on")
         return bool(value)
+
+    #  -------------------------------------- Async Omni output (PR #4476) -----------------------------
+    # These gate/snapshot helpers are device-agnostic on GPUARModelRunner, so we
+    # bind the GPU implementations directly instead of duplicating them. They only
+    # touch generic runner state (use_async_scheduling, omni_prefix_cache,
+    # speculative_config, model_config, model) and call other methods resolved via
+    # ``self`` (all provided by NPUARModelRunner / OmniNPUModelRunner). The
+    # accelerator stream/event work inside them is routed through
+    # ``_get_or_create_omni_payload_copy_stream`` and the device-agnostic
+    # ``gpu_ar_model_runner`` module helpers.
+    _model_omni_flag = staticmethod(GPUARModelRunner._model_omni_flag)
+    _snapshot_scheduler_output_for_async_omni_output = staticmethod(
+        GPUARModelRunner._snapshot_scheduler_output_for_async_omni_output
+    )
+    _runner_model_omni_flag = GPUARModelRunner._runner_model_omni_flag
+    _model_omni_pooler_payload_include_hidden = GPUARModelRunner._model_omni_pooler_payload_include_hidden
+    _should_use_async_omni_output = GPUARModelRunner._should_use_async_omni_output
+    _build_omni_async_snapshot_payload = GPUARModelRunner._build_omni_async_snapshot_payload
+    _snapshot_omni_output_tensors_for_async_output = GPUARModelRunner._snapshot_omni_output_tensors_for_async_output
+    _maybe_run_eager_omni_postprocess_before_async_output = (
+        GPUARModelRunner._maybe_run_eager_omni_postprocess_before_async_output
+    )
+    _get_or_create_omni_payload_copy_stream = GPUARModelRunner._get_or_create_omni_payload_copy_stream
     #  -------------------------------------- Omni-new -------------------------------------------------
 
     @torch.inference_mode()
@@ -861,9 +894,6 @@ class NPUARModelRunner(OmniNPUModelRunner):
         #  -------------------------------------- Omni-new -------------------------------------------------
         kv_extracted_req_ids = getattr(self, "kv_extracted_req_ids", None)
         self.kv_extracted_req_ids = None
-        combined_hidden_states = None
-        combined_multimodal_outputs = None
-        mm_cpu = {}
         #  -------------------------------------- Omni-new -------------------------------------------------
 
 
@@ -1009,6 +1039,7 @@ class NPUARModelRunner(OmniNPUModelRunner):
                 routed_experts_lists = self._omni_extract_routed_experts(scheduler_output)
 
         #  -------------------------------------- Omni-new -------------------------------------------------
+        # Metadata computed on live runner state before any async snapshot / deferral.
         engine_output_type, downstream_req_ids = self._resolve_pooler_payload_req_ids(req_ids_output_copy)
         sparse_mm_req_ids = self._sparse_mm_req_ids(multimodal_outputs)
         sparse_mm_index = {rid: i for i, rid in enumerate(sparse_mm_req_ids or [])}
@@ -1017,23 +1048,10 @@ class NPUARModelRunner(OmniNPUModelRunner):
             downstream_req_ids = [rid for rid in req_ids_output_copy if rid in sparse_req_id_set]
         needs_pooler_payload = len(downstream_req_ids) > 0
         downstream_req_id_set = set(downstream_req_ids)
-        hidden_states_cpu = None
-        req_hidden_states_cpu: dict[str, torch.Tensor] | None = None
         audio_sparse_output = engine_output_type == "audio" and sparse_mm_req_ids is not None
         needs_scheduled_hidden_payload = needs_pooler_payload and (
             self.omni_prefix_cache is None or not self._model_needs_full_prefix_hidden_states()
         )
-        if needs_scheduled_hidden_payload:
-            num_valid_tokens = min(
-                int(scheduler_output.total_num_scheduled_tokens),
-                int(hidden_states.shape[0]),
-            )
-            if audio_sparse_output:
-                pass
-            elif len(downstream_req_ids) == len(req_ids_output_copy):
-                hidden_states_cpu = hidden_states[:num_valid_tokens].detach().to("cpu").contiguous()
-            else:
-                req_hidden_states_cpu = {}
         num_scheduled_tokens_np = getattr(self, "_omni_num_scheduled_tokens_np", None)
         if num_scheduled_tokens_np is None:
             req_ids = self.input_batch.req_ids
@@ -1045,150 +1063,210 @@ class NPUARModelRunner(OmniNPUModelRunner):
         if callable(query_start_loc_cpu):
             query_start_loc_cpu = query_start_loc_cpu()
 
-        pooler_output: list[dict[str, object]] | None = None
-        if needs_pooler_payload:
-            combined_hidden_states = None
-            combined_multimodal_outputs = None
-            mm_cpu = None
-            if self.omni_prefix_cache is not None:
-                (
-                    combined_hidden_states,
-                    combined_multimodal_outputs,
-                ) = self._maybe_get_combined_prefix_cache_tensors(
-                    hidden_states,
-                    multimodal_outputs,
-                    scheduler_output.num_scheduled_tokens,
-                )
-            if self.omni_prefix_cache is None or combined_multimodal_outputs is None:
-                mm_cpu = build_mm_cpu(
-                    flatten_payload(multimodal_outputs) if multimodal_outputs else multimodal_outputs
-                )
+        # Async Omni output (PR #4476): move the per-request payload construction
+        # off the AR decode critical path into a background builder, after
+        # snapshotting hidden/mm tensors to CPU on a dedicated copy stream.
+        # Disabled for the ascend profiling-chunk path, which needs the output
+        # synchronously to record execution_time_ms.
+        use_async_omni_output = self._should_use_async_omni_output() and not (
+            self.ascend_config.profiling_chunk_config.enabled and hasattr(self, "_execution_start_time")
+        )
 
-            self._process_additional_information_updates(
-                hidden_states,
-                multimodal_outputs,
-                num_scheduled_tokens_np,
-                scheduler_output,
-                combined_hidden_states,
-                combined_multimodal_outputs,
-                req_ids_filter=downstream_req_id_set,
+        # Snapshot mutable python state so the deferred builder cannot observe the
+        # next decode step mutating shared runner structures (mirrors GPU AR runner).
+        scheduler_output = self._snapshot_scheduler_output_for_async_omni_output(scheduler_output)
+        req_ids_output_copy = list(req_ids_output_copy)
+        req_id_to_index_output_copy = dict(req_id_to_index_output_copy)
+        valid_sampled_token_ids = [list(token_ids) for token_ids in valid_sampled_token_ids]
+        logprobs_lists = copy(logprobs_lists) if logprobs_lists is not None else None
+        prompt_logprobs_dict = dict(prompt_logprobs_dict) if prompt_logprobs_dict is not None else {}
+
+        # Models with a postprocess hook (e.g. talker) must run it on live device
+        # tensors before the async D2H snapshot; the deferred builder then skips it.
+        omni_postprocess_already_applied = False
+        if use_async_omni_output:
+            omni_postprocess_already_applied = self._maybe_run_eager_omni_postprocess_before_async_output(
+                hidden_states=hidden_states,
+                multimodal_outputs=multimodal_outputs,
+                num_scheduled_tokens_np=num_scheduled_tokens_np,
+                scheduler_output=scheduler_output,
+                req_ids_output_copy=req_ids_output_copy,
+                query_start_loc_cpu=query_start_loc_cpu,
             )
 
-            if req_hidden_states_cpu is not None and combined_hidden_states is None:
-                for rid in downstream_req_ids:
+        # Snapshot hidden/mm to CPU asynchronously (async) or pass them through
+        # live (sync), reusing the device-agnostic GPU snapshot helper.
+        output_tensor_snapshot = self._snapshot_omni_output_tensors_for_async_output(
+            use_async_omni_output=use_async_omni_output,
+            hidden_states=hidden_states,
+            staged_hidden_states_cpu=None,
+            multimodal_outputs=multimodal_outputs,
+        )
+
+        def output_builder() -> OmniModelRunnerOutput:
+            if output_tensor_snapshot.async_payload is not None:
+                with record_function_or_nullcontext("omni_async_output:wait_cpu_payload"):
+                    output_tensor_snapshot.async_payload.wait()
+            hidden_states = output_tensor_snapshot.hidden_states
+            multimodal_outputs = output_tensor_snapshot.multimodal_outputs
+
+            combined_hidden_states = None
+            combined_multimodal_outputs = None
+            hidden_states_cpu = None
+            req_hidden_states_cpu: dict[str, torch.Tensor] | None = None
+            if needs_scheduled_hidden_payload:
+                num_valid_tokens = min(
+                    int(scheduler_output.total_num_scheduled_tokens),
+                    int(hidden_states.shape[0]),
+                )
+                if audio_sparse_output:
+                    pass
+                elif len(downstream_req_ids) == len(req_ids_output_copy):
+                    hidden_states_cpu = hidden_states[:num_valid_tokens].detach().to("cpu").contiguous()
+                else:
+                    req_hidden_states_cpu = {}
+
+            pooler_output: list[dict[str, object]] | None = None
+            if needs_pooler_payload:
+                mm_cpu = None
+                if self.omni_prefix_cache is not None:
+                    (
+                        combined_hidden_states,
+                        combined_multimodal_outputs,
+                    ) = self._maybe_get_combined_prefix_cache_tensors(
+                        hidden_states,
+                        multimodal_outputs,
+                        scheduler_output.num_scheduled_tokens,
+                    )
+                if self.omni_prefix_cache is None or combined_multimodal_outputs is None:
+                    mm_cpu = build_mm_cpu(
+                        flatten_payload(multimodal_outputs) if multimodal_outputs else multimodal_outputs
+                    )
+
+                if not omni_postprocess_already_applied:
+                    self._process_additional_information_updates(
+                        hidden_states,
+                        multimodal_outputs,
+                        num_scheduled_tokens_np,
+                        scheduler_output,
+                        combined_hidden_states,
+                        combined_multimodal_outputs,
+                        req_ids_filter=downstream_req_id_set,
+                    )
+
+                if req_hidden_states_cpu is not None and combined_hidden_states is None:
+                    for rid in downstream_req_ids:
+                        idx = req_id_to_index_output_copy[rid]
+                        start = int(query_start_loc_cpu[idx])
+                        sched = int(num_scheduled_tokens_np[idx])
+                        end = start + sched
+                        req_hidden_states_cpu[rid] = hidden_states[start:end].detach().to("cpu").contiguous()
+
+                pooler_output = []
+                for rid in req_ids_output_copy:
+                    if rid not in downstream_req_id_set:
+                        pooler_output.append({})
+                        continue
                     idx = req_id_to_index_output_copy[rid]
                     start = int(query_start_loc_cpu[idx])
                     sched = int(num_scheduled_tokens_np[idx])
                     end = start + sched
-                    req_hidden_states_cpu[rid] = hidden_states[start:end].detach().to("cpu").contiguous()
+                    payload: dict[str, object] = {}
+                    if not audio_sparse_output:
+                        if req_hidden_states_cpu is not None and combined_hidden_states is None:
+                            req_hidden_states = req_hidden_states_cpu[rid]
+                        else:
+                            req_hidden_states = self._resolve_req_hidden_states(
+                                hidden_states_cpu,
+                                combined_hidden_states,
+                                rid,
+                                start,
+                                end,
+                            )
+                        payload["hidden"] = req_hidden_states
 
-            pooler_output = []
-            for rid in req_ids_output_copy:
-                if rid not in downstream_req_id_set:
-                    pooler_output.append({})
-                    continue
-                idx = req_id_to_index_output_copy[rid]
-                start = int(query_start_loc_cpu[idx])
-                sched = int(num_scheduled_tokens_np[idx])
-                end = start + sched
-                payload: dict[str, object] = {}
-                if not audio_sparse_output:
-                    if req_hidden_states_cpu is not None and combined_hidden_states is None:
-                        req_hidden_states = req_hidden_states_cpu[rid]
-                    else:
-                        req_hidden_states = self._resolve_req_hidden_states(
-                            hidden_states_cpu,
-                            combined_hidden_states,
-                            rid,
-                            start,
-                            end,
-                        )
-                    payload["hidden"] = req_hidden_states
+                    mm_payload: dict[str, object] = {}
+                    if combined_multimodal_outputs or mm_cpu:
+                        if combined_multimodal_outputs:
+                            # Prefix cache enabled; all items have already been processed
+                            # and split apart for each request as needed, and all tensors
+                            # have already been detached to the CPU.  Lists are kept as
+                            # passthrough data for consistent behavior in postprocess.
+                            # Recurse into nested dicts so list-valued sub-keys (e.g.
+                            # embed.tts_bos = [tensor]) are unwrapped to bare tensors
+                            # at the leaves; downstream flatten_payload then yields a
+                            # wire-clean dict[str, torch.Tensor].
+                            def _unwrap_lists(v):
+                                if isinstance(v, list):
+                                    return v[idx] if idx < len(v) else v[0]
+                                if isinstance(v, dict):
+                                    return {k: _unwrap_lists(sv) for k, sv in v.items()}
+                                return v
 
-                mm_payload: dict[str, object] = {}
-                if combined_multimodal_outputs or mm_cpu:
-                    if combined_multimodal_outputs:
-                        # Prefix cache enabled; all items have already been processed
-                        # and split apart for each request as needed, and all tensors
-                        # have already been detached to the CPU.  Lists are kept as
-                        # passthrough data for consistent behavior in postprocess.
-                        # Recurse into nested dicts so list-valued sub-keys (e.g.
-                        # embed.tts_bos = [tensor]) are unwrapped to bare tensors
-                        # at the leaves; downstream flatten_payload then yields a
-                        # wire-clean dict[str, torch.Tensor].
-                        def _unwrap_lists(v):
-                            if isinstance(v, list):
-                                return v[idx] if idx < len(v) else v[0]
-                            if isinstance(v, dict):
-                                return {k: _unwrap_lists(sv) for k, sv in v.items()}
-                            return v
-
-                        for mm_key in combined_multimodal_outputs.keys():
-                            mm_payload[mm_key] = _unwrap_lists(combined_multimodal_outputs[mm_key][rid])
-                    else:
-                        for mm_key, mm_val in mm_cpu.items():
-                            if mm_key in {"meta.req_id", "meta.sparse_audio"}:
-                                continue
-                            if audio_sparse_output and isinstance(mm_val, list):
-                                sparse_idx = sparse_mm_index.get(rid)
-                                if sparse_idx is None:
+                            for mm_key in combined_multimodal_outputs.keys():
+                                mm_payload[mm_key] = _unwrap_lists(combined_multimodal_outputs[mm_key][rid])
+                        else:
+                            for mm_key, mm_val in mm_cpu.items():
+                                if mm_key in {"meta.req_id", "meta.sparse_audio"}:
                                     continue
-                                if sparse_idx >= len(mm_val):
-                                    logger.warning(
-                                        "Sparse multimodal payload mismatch for request %s: index %d >= %d.",
-                                        rid,
-                                        sparse_idx,
-                                        len(mm_val),
+                                if audio_sparse_output and isinstance(mm_val, list):
+                                    sparse_idx = sparse_mm_index.get(rid)
+                                    if sparse_idx is None:
+                                        continue
+                                    if sparse_idx >= len(mm_val):
+                                        logger.warning(
+                                            "Sparse multimodal payload mismatch for request %s: index %d >= %d.",
+                                            rid,
+                                            sparse_idx,
+                                            len(mm_val),
+                                        )
+                                        continue
+                                    sparse_val = mm_val[sparse_idx]
+                                    mm_payload[mm_key] = (
+                                        sparse_val.clone() if isinstance(sparse_val, torch.Tensor) else sparse_val
                                     )
                                     continue
-                                sparse_val = mm_val[sparse_idx]
-                                mm_payload[mm_key] = (
-                                    sparse_val.clone() if isinstance(sparse_val, torch.Tensor) else sparse_val
+                                mm_payload[mm_key] = to_payload_element(
+                                    element=mm_val,
+                                    idx=idx,
+                                    start=start,
+                                    end=end,
+                                    pass_lists_through=False,
+                                    seq_len=hidden_seq_len,
+                                    scheduled_seq_len=scheduled_seq_len,
                                 )
-                                continue
-                            mm_payload[mm_key] = to_payload_element(
-                                element=mm_val,
-                                idx=idx,
-                                start=start,
-                                end=end,
-                                pass_lists_through=False,
-                                seq_len=hidden_seq_len,
-                                scheduled_seq_len=scheduled_seq_len,
-                            )
-                    payload.update(mm_payload)
-                pooler_output.append(flatten_payload(payload))
+                        payload.update(mm_payload)
+                    pooler_output.append(flatten_payload(payload))
 
-        pooler_output = pooler_output or []
-        if self._async_chunk:
-            pooler_inter, pooler_client = partition_payload_list(pooler_output)
-        else:
-            # Non-async-chunk ships the full payload to the next stage via
-            # inter_stage_outputs (the NPU runner has no separate full-payload
-            # accumulate). #4527's (None, pooler_output) starved it. (PR #4792)
-            pooler_inter, pooler_client = pooler_output, pooler_output
-        inter_stage_outputs = self._build_multimodal_outputs(pooler_inter)
-        multimodal_outputs = self._build_multimodal_outputs(pooler_client)
-        model_runner_output = OmniModelRunnerOutput(
-            req_ids=req_ids_output_copy,
-            req_id_to_index=req_id_to_index_output_copy,
-            sampled_token_ids=valid_sampled_token_ids,
-            logprobs=logprobs_lists,
-            prompt_logprobs_dict=prompt_logprobs_dict,
-            pooler_output=None,
-            multimodal_outputs=multimodal_outputs,
-            inter_stage_outputs=inter_stage_outputs,
-            kv_connector_output=kv_connector_output,
-            ec_connector_output=ec_connector_output if self.supports_mm_inputs else None,
-            cudagraph_stats=cudagraph_stats,
-        )
-        model_runner_output.kv_extracted_req_ids = kv_extracted_req_ids
-        model_runner_output.routed_experts = routed_experts_lists
-        #  -------------------------------------- Omni-new -------------------------------------------------
+            pooler_output = pooler_output or []
+            if self._async_chunk:
+                pooler_inter, pooler_client = partition_payload_list(pooler_output)
+            else:
+                # Non-async-chunk ships the full payload to the next stage via
+                # inter_stage_outputs (the NPU runner has no separate full-payload
+                # accumulate). #4527's (None, pooler_output) starved it. (PR #4792)
+                pooler_inter, pooler_client = pooler_output, pooler_output
+            inter_stage_outputs = self._build_multimodal_outputs(pooler_inter)
+            client_multimodal_outputs = self._build_multimodal_outputs(pooler_client)
+            built_output = OmniModelRunnerOutput(
+                req_ids=req_ids_output_copy,
+                req_id_to_index=req_id_to_index_output_copy,
+                sampled_token_ids=valid_sampled_token_ids,
+                logprobs=logprobs_lists,
+                prompt_logprobs_dict=prompt_logprobs_dict,
+                pooler_output=None,
+                multimodal_outputs=client_multimodal_outputs,
+                inter_stage_outputs=inter_stage_outputs,
+                kv_connector_output=kv_connector_output,
+                ec_connector_output=ec_connector_output if self.supports_mm_inputs else None,
+                cudagraph_stats=cudagraph_stats,
+            )
+            built_output.kv_extracted_req_ids = kv_extracted_req_ids
+            built_output.routed_experts = routed_experts_lists
+            return built_output
 
-        if self.ascend_config.profiling_chunk_config.enabled and hasattr(self, "_execution_start_time"):
-            self._sync_device()
-            model_runner_output.execution_time_ms = (time.perf_counter() - self._execution_start_time) * 1000.0
-
+        # Step-owned side effects must run eagerly on the main thread (not in the
+        # deferred builder) so the next decode step observes consistent state.
         if self.dynamic_eplb:
             with record_function_or_nullcontext("EPLB update"):
                 self.eplb_updator.forward_end()
@@ -1213,6 +1291,29 @@ class NPUARModelRunner(OmniNPUModelRunner):
             pp = get_pp_group()
             if pp.world_size > 1 and pp.is_last_rank:
                 self._pp_broadcast_prev_sampled_token_ids(sampler_output.sampled_token_ids)
+
+        if use_async_omni_output:
+            async_output = OmniAsyncGPUModelRunnerOutput(
+                model_runner_output_builder=output_builder,
+                cuda_device=self.device,
+                sampled_token_ids=sampler_output.sampled_token_ids,
+                logprobs_tensors=sampler_output.logprobs_tensors,
+                invalid_req_indices=invalid_req_indices,
+                async_output_copy_stream=self.async_output_copy_stream,
+                vocab_size=self.input_batch.vocab_size,
+            )
+            self.input_batch.set_async_sampled_token_ids(
+                async_output.sampled_token_ids_cpu,
+                async_output.async_copy_ready_event,
+            )
+            return async_output
+
+        model_runner_output = output_builder()
+        #  -------------------------------------- Omni-new -------------------------------------------------
+
+        if self.ascend_config.profiling_chunk_config.enabled and hasattr(self, "_execution_start_time"):
+            self._sync_device()
+            model_runner_output.execution_time_ms = (time.perf_counter() - self._execution_start_time) * 1000.0
 
         if not self.use_async_scheduling:
             return model_runner_output
