@@ -10,6 +10,7 @@ import json
 import os
 import signal
 from types import FrameType
+from typing import Any
 
 import uvloop
 from vllm.entrypoints.cli.types import CLISubcommand
@@ -41,6 +42,17 @@ Search by using: `--help=<ConfigGroup>` to explore options by section (e.g.,
 --help=OmniConfig)
   Use `--help=all` to show all available flags at once.
 """
+
+
+def _parse_stage_overrides(value: str) -> dict[str, dict[str, Any]]:
+    """Parse and validate ``--stage-overrides`` at the CLI boundary."""
+    try:
+        parsed = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise argparse.ArgumentTypeError(f"--stage-overrides is not valid JSON: {exc}. Got: {value!r}") from exc
+    if not isinstance(parsed, dict) or any(not isinstance(overrides, dict) for overrides in parsed.values()):
+        raise argparse.ArgumentTypeError("--stage-overrides must be a JSON object of stage-id to override objects")
+    return parsed
 
 
 def _ensure_vllm_platform():
@@ -266,7 +278,7 @@ class OmniServeCommand(CLISubcommand):
         )
         omni_config_group.add_argument(
             "--stage-overrides",
-            type=str,
+            type=_parse_stage_overrides,
             default=None,
             help="Per-stage JSON overrides. Example: "
             '\'{"0": {"gpu_memory_utilization": 0.8}, "2": {"enforce_eager": true}}\'',

@@ -293,7 +293,11 @@ class TestResolveOmniConfig:
         kwargs = {"dtype": torch.float32}
         resolved = resolve_omni_config(
             "black-forest-labs/FLUX.2-klein-4B",
+            trust_remote_code=False,
+            deploy_config_path=None,
             cli_overrides=kwargs,
+            stage_overrides=None,
+            strategy_config_path=None,
         )
         assert resolved.config_path is None
         assert len(resolved.stage_configs) == 1

@@ -18,7 +18,6 @@ from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import janus
-import torch
 from omegaconf import OmegaConf
 from vllm import envs as vllm_envs
 from vllm.inputs import PromptType
@@ -846,7 +845,7 @@ class AsyncOmniEngine:
         stage_configs_path = kwargs.pop("stage_configs_path", None)
         deploy_config_path = kwargs.pop("deploy_config", None)
         strategy_config_path = kwargs.pop("strategy_config", None)
-        stage_overrides_json = kwargs.pop("stage_overrides", None)
+        stage_overrides = kwargs.pop("stage_overrides", None)
         explicit_stage_configs = kwargs.pop("stage_configs", None)
         if explicit_stage_configs is not None:
             logger.warning(
@@ -867,7 +866,7 @@ class AsyncOmniEngine:
             trust_remote_code=trust_remote_code,
             cli_overrides=kwargs,
             deploy_config_path=deploy_config_path,
-            stage_overrides=stage_overrides_json,
+            stage_overrides=stage_overrides,
             strategy_config_path=strategy_config_path,
         )
         config_path = resolved.config_path
