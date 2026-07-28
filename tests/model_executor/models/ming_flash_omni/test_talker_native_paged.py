@@ -223,6 +223,32 @@ def test_resolve_voice_preset_meta_sums_multi_clip_samples(tmp_path, monkeypatch
     assert meta == {"DB30": {"prompt_text": "ref", "prompt_wav_len": 2, "spk_emb_count": 2}}
 
 
+def test_resolve_voice_preset_meta_probes_configs_in_the_resolved_local_dir(tmp_path, monkeypatch):
+    """Config probing must reuse the directory the manifest lookup resolved.
+
+    Probing a bare repo id instead costs one HF hub round-trip per candidate
+    (~3 min on a mirrored hub) even though the snapshot is already on disk.
+    """
+    from vllm_omni.model_executor.models.ming_flash_omni import voice_presets
+
+    (tmp_path / "voice_name.json").write_text("{}")
+    seen: list[str] = []
+
+    monkeypatch.setattr(
+        voice_presets, "_locate_voice_manifest", lambda *_: (str(tmp_path / "voice_name.json"), str(tmp_path))
+    )
+    monkeypatch.setattr(
+        voice_presets,
+        "_resolve_prompt_wav_geometry",
+        lambda talker_dir, model_path: (seen.append(talker_dir), (16000, 320, 4, 2))[1],
+    )
+    monkeypatch.setattr(voice_presets, "_resolve_spkemb_path", lambda *_: None)
+
+    voice_presets.resolve_voice_preset_meta.__wrapped__("some-org/some-repo")
+
+    assert seen == [str(tmp_path)]
+
+
 def test_stamp_ming_talker_voice_meta_derives_preset_geometry(monkeypatch):
     from vllm_omni.model_executor.models.ming_flash_omni import voice_presets
 

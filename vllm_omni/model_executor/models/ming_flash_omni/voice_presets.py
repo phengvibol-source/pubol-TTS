@@ -157,11 +157,16 @@ def resolve_voice_preset_meta(model_path: str | None, download_dir: str | None =
     manifest_path, base_dir = _locate_voice_manifest(talker_dir, model_path, download_dir)
     if manifest_path is None:
         return {}
-    geometry = _resolve_prompt_wav_geometry(talker_dir, model_path)
+    # Locating the manifest resolves a local snapshot directory even when
+    # model_path is a bare repo id. Probe configs there rather than by repo id:
+    # every from_pretrained candidate on a repo id is an HF hub round-trip, and
+    # the talker worker pays them again at init (~3 min on a mirrored hub).
+    local_talker_dir = base_dir or talker_dir
+    geometry = _resolve_prompt_wav_geometry(local_talker_dir, model_path)
     if geometry is None:
         return {}
     vae_sr, hop_size, vae_patch_size, patch_size = geometry
-    spkemb_available = _resolve_spkemb_path(talker_dir, model_path) is not None
+    spkemb_available = _resolve_spkemb_path(local_talker_dir, model_path) is not None
 
     meta: dict[str, dict[str, Any]] = {}
     for name, paths, prompt_text in _load_voice_manifest_entries(manifest_path, base_dir):
