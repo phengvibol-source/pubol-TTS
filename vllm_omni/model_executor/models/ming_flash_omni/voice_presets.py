@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from functools import cached_property
+from functools import cached_property, lru_cache
 from typing import TYPE_CHECKING, Any
 
 import soundfile as sf
@@ -19,7 +19,7 @@ from vllm.logger import init_logger
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
 from .spk_embedding import SpkembExtractor
-from .talker_module import resample
+from .talker_module import ming_prompt_wav_len, resample
 
 if TYPE_CHECKING:
     from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAE
@@ -31,6 +31,145 @@ logger = init_logger(__name__)
 
 class InvalidPromptWavError(ValueError):
     """Prompt wav failed local validation and can be skipped in list mode."""
+
+
+def _locate_voice_manifest(talker_dir: str, model_path: str, download_dir: str | None) -> tuple[str | None, str | None]:
+    """Return ``(voice_name.json path, base dir)``, or ``(None, None)`` if absent."""
+    for candidate in (talker_dir, model_path):
+        path = os.path.join(candidate, "data", "voice_name.json")
+        if os.path.isfile(path):
+            return path, candidate
+
+    if not os.path.isdir(model_path):
+        try:
+            hf_root = download_weights_from_hf_specific(
+                model_path,
+                download_dir,
+                allow_patterns=["talker/data/**"],
+                require_all=True,
+            )
+            candidate = os.path.join(hf_root, "talker", "data", "voice_name.json")
+            if os.path.isfile(candidate):
+                return candidate, os.path.join(hf_root, "talker")
+        except Exception as e:  # pragma: no cover
+            logger.info("Could not download voice presets from HF: %s", e)
+
+    return None, None
+
+
+def _first_resolvable_config(config_cls: Any, candidates: list[tuple[str, str | None]]) -> Any | None:
+    """First config that loads from ``(path, subfolder)`` candidates, else ``None``."""
+    for path, subfolder in candidates:
+        try:
+            if subfolder is None:
+                return config_cls.from_pretrained(path)
+            return config_cls.from_pretrained(path, subfolder=subfolder, trust_remote_code=True)
+        except Exception:
+            continue
+    return None
+
+
+def _resolve_prompt_wav_geometry(talker_dir: str, model_path: str) -> tuple[int, int, int, int] | None:
+    """Return ``(vae_sample_rate, hop_size, vae_patch_size, patch_size)`` from config JSON.
+
+    Candidates mirror the talker's own config resolution so both processes read
+    the same files; no weights are loaded.
+    """
+    from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAEConfig
+    from vllm_omni.transformers_utils.configs.ming_flash_omni import MingFlashOmniTalkerConfig
+
+    talker_config = _first_resolvable_config(
+        MingFlashOmniTalkerConfig,
+        [*([(talker_dir, None)] if os.path.isdir(talker_dir) else []), (model_path, "talker")],
+    )
+    if talker_config is None:
+        logger.info("Could not resolve talker config for prompt-wav geometry")
+        return None
+
+    vae_path = talker_config.audio_vae_path or os.path.join(talker_dir, "vae")
+    vae_config = _first_resolvable_config(
+        AudioVAEConfig,
+        [*([(vae_path, None)] if os.path.isdir(vae_path) else []), (model_path, "talker/vae"), (model_path, "vae")],
+    )
+    if vae_config is None:
+        logger.info("Could not resolve AudioVAE config for prompt-wav geometry")
+        return None
+
+    enc_kwargs = vae_config.enc_kwargs or {}
+    return (
+        int(vae_config.sample_rate),
+        int(enc_kwargs.get("hop_size", enc_kwargs.get("input_dim", 320))),
+        int(getattr(vae_config, "patch_size", 4)),
+        int(talker_config.patch_size),
+    )
+
+
+def _resampled_sample_count(frames: int, orig_sr: int, target_sr: int) -> int:
+    """Sample count after ``talker_module.resample``, which truncates rather than rounds."""
+    if orig_sr == target_sr:
+        return int(frames)
+    return int(frames * (target_sr / orig_sr))
+
+
+def _spkemb_model_available(talker_dir: str, model_path: str) -> bool:
+    """Whether campplus.onnx resolves; it decides if a preset carries a speaker embedding."""
+    for candidate in (talker_dir, model_path):
+        if os.path.isfile(os.path.join(candidate, "campplus.onnx")):
+            return True
+    try:
+        return bool(cached_file(model_path, "campplus.onnx", subfolder="talker"))
+    except Exception:
+        return False
+
+
+@lru_cache(maxsize=8)
+def resolve_voice_preset_meta(model_path: str | None, download_dir: str | None = None) -> dict[str, dict[str, Any]]:
+    """Derive ``{voice_name: {prompt_text, prompt_wav_len, spk_emb_count}}`` from disk.
+
+    Lets the stage input processor size prompt-KV slots from the manifest and
+    wav headers alone, with no state passed from the talker; the talker checks
+    its registrations against it in ``_verify_derived_meta``. Empty when no
+    manifest or config resolves. Cached and shared — treat as read-only.
+    """
+    if not model_path:
+        return {}
+    talker_dir = os.path.join(model_path, "talker") if os.path.isdir(os.path.join(model_path, "talker")) else model_path
+
+    manifest_path, base_dir = _locate_voice_manifest(talker_dir, model_path, download_dir)
+    if manifest_path is None:
+        return {}
+    geometry = _resolve_prompt_wav_geometry(talker_dir, model_path)
+    if geometry is None:
+        return {}
+    vae_sr, hop_size, vae_patch_size, patch_size = geometry
+    spk_emb_count = 1 if _spkemb_model_available(talker_dir, model_path) else 0
+
+    with open(manifest_path) as f:
+        voice_dict = json.load(f)
+
+    meta: dict[str, dict[str, Any]] = {}
+    for name, info in voice_dict.items():
+        wav_path = info.get("prompt_wav_path", "")
+        if not wav_path:
+            continue
+        if not os.path.isabs(wav_path) and base_dir:
+            wav_path = os.path.join(base_dir, wav_path)
+        try:
+            header = sf.info(wav_path)
+        except Exception as e:
+            logger.warning("Voice preset '%s': cannot read wav header at %s: %s", name, wav_path, e)
+            continue
+        meta[name] = {
+            "prompt_text": info.get("prompt_text", "") or "",
+            "prompt_wav_len": ming_prompt_wav_len(
+                _resampled_sample_count(header.frames, header.samplerate, vae_sr),
+                hop_size=hop_size,
+                vae_patch_size=vae_patch_size,
+                patch_size=patch_size,
+            ),
+            "spk_emb_count": spk_emb_count,
+        }
+    return meta
 
 
 class VoicePresetRegistry:
@@ -143,7 +282,7 @@ class VoicePresetRegistry:
 
         Each entry is registered onto the supplied device and dtype.
         """
-        voice_json_path, base_dir = self._locate_manifest()
+        voice_json_path, base_dir = _locate_voice_manifest(self._talker_dir, self._model_path, self._download_dir)
         if voice_json_path is None:
             logger.info("No voice_name.json found; voice presets unavailable")
             return
@@ -168,29 +307,38 @@ class VoicePresetRegistry:
             except Exception as e:  # pragma: no cover — manifest is best-effort
                 logger.warning("Failed to register voice preset '%s': %s", name, e)
 
-        self._write_prompt_meta_sidecar()
+        self._verify_derived_meta()
 
-    def _write_prompt_meta_sidecar(self) -> None:
-        """Publish per-voice prompt lengths so the stage input processor can
-        size native prompt-KV slots to match the model's prefill embeddings.
+    def _verify_derived_meta(self) -> None:
+        """Cross-check registrations against ``resolve_voice_preset_meta``.
 
-        ``prompt_wav_len`` is only known after the AudioVAE encodes each preset
-        wav, so it cannot be derived ahead of time by the input processor.
+        Every voice that sizes prompt-KV slots must be registered with exactly
+        the derived geometry, so a mismatch fails here instead of resurfacing as
+        a prefill length error on the first request naming that voice.
         """
-        from .talker_module import write_ming_voice_meta
+        if self._audio_vae is None:
+            logger.warning("AudioVAE unavailable; skipping voice preset geometry cross-check")
+            return
 
-        meta: dict[str, dict[str, Any]] = {}
-        for name, info in self.registered.items():
+        for name, expected in resolve_voice_preset_meta(self._model_path, self._download_dir).items():
+            info = self.registered.get(name)
+            if info is None:
+                raise RuntimeError(
+                    f"Voice preset '{name}' is listed in voice_name.json but failed to register; "
+                    "the stage input processor would still reserve prompt-KV slots for it"
+                )
             emb = info.get("prompt_wav_emb")
-            prompt_wav_len = int(emb.size(1)) if emb is not None and hasattr(emb, "size") else 0
+            actual_len = int(emb.size(1)) if emb is not None else 0
             spk = info.get("spk_emb")
-            spk_emb_count = len(spk) if isinstance(spk, list) else (0 if spk is None else 1)
-            meta[name] = {
-                "prompt_text": info.get("prompt_text", "") or "",
-                "prompt_wav_len": prompt_wav_len,
-                "spk_emb_count": spk_emb_count,
-            }
-        write_ming_voice_meta(self._model_path, meta)
+            actual_spk = len(spk) if isinstance(spk, list) else (0 if spk is None else 1)
+            if actual_len != expected["prompt_wav_len"] or actual_spk != expected["spk_emb_count"]:
+                raise RuntimeError(
+                    f"Voice preset '{name}' geometry mismatch: registered "
+                    f"(prompt_wav_len={actual_len}, spk_emb_count={actual_spk}), but the "
+                    f"config-derived values used to size prompt-KV slots are "
+                    f"(prompt_wav_len={expected['prompt_wav_len']}, "
+                    f"spk_emb_count={expected['spk_emb_count']})"
+                )
 
     @cached_property
     def _spkemb_extractor(self) -> SpkembExtractor:
@@ -277,6 +425,13 @@ class VoicePresetRegistry:
         if self._audio_vae is None:
             return None, None
 
+        expected_len = ming_prompt_wav_len(
+            speech.shape[-1],
+            hop_size=self._audio_vae.encoder.hop_size,
+            vae_patch_size=self._audio_vae.encoder.patch_size,
+            patch_size=self._patch_size,
+        )
+
         patch_pt = self._audio_vae.encoder.hop_size * max(1, self._audio_vae.encoder.patch_size) * self._patch_size
         if speech.shape[-1] % patch_pt != 0:
             pad_len = (speech.shape[-1] + patch_pt - 1) // patch_pt * patch_pt
@@ -295,26 +450,8 @@ class VoicePresetRegistry:
         prompt_wav_emb = self._aggregator(prompt_wav_lat)
         prompt_wav_lat = prompt_wav_lat.reshape(1, -1, prompt_wav_lat.shape[-1])
         prompt_wav_emb = prompt_wav_emb.reshape(1, -1, prompt_wav_emb.shape[-1])
+        assert prompt_wav_emb.size(1) == expected_len, (
+            f"voice preset '{voice_name}': AudioVAE produced {prompt_wav_emb.size(1)} prompt-wav "
+            f"frames but ming_prompt_wav_len derived {expected_len}"
+        )
         return prompt_wav_lat, prompt_wav_emb
-
-    def _locate_manifest(self) -> tuple[str | None, str | None]:
-        for candidate in (self._talker_dir, self._model_path):
-            path = os.path.join(candidate, "data", "voice_name.json")
-            if os.path.isfile(path):
-                return path, candidate
-
-        if not os.path.isdir(self._model_path):
-            try:
-                hf_root = download_weights_from_hf_specific(
-                    self._model_path,
-                    self._download_dir,
-                    allow_patterns=["talker/data/**"],
-                    require_all=True,
-                )
-                candidate = os.path.join(hf_root, "talker", "data", "voice_name.json")
-                if os.path.isfile(candidate):
-                    return candidate, os.path.join(hf_root, "talker")
-            except Exception as e:  # pragma: no cover
-                logger.info("Could not download voice presets from HF: %s", e)
-
-        return None, None

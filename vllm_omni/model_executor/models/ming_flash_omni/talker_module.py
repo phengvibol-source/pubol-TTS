@@ -493,48 +493,23 @@ def build_tts_prompt_token_ids(
     )
 
 
-def ming_voice_meta_path(model_id: str | None) -> str:
-    """Deterministic path for the per-voice prompt-length sidecar.
+def ming_prompt_wav_len(
+    num_samples: int,
+    *,
+    hop_size: int,
+    vae_patch_size: int,
+    patch_size: int,
+) -> int:
+    """Prompt-wav frames for ``num_samples`` samples at the AudioVAE sample rate.
 
-    The talker worker (which runs the AudioVAE) writes this file at model
-    init; the stage input processor — a different process that must size
-    prompt-KV slots before the model runs — reads it. Keyed by model id so
-    unrelated deployments don't collide; a key miss just degrades to "no
-    preset" rather than a slot mismatch.
+    One LLM token per ``hop_size * vae_patch_size * patch_size`` samples, with a
+    partial group zero-padded to a whole one (see ``_build_wav_embeddings``), so
+    the stage input processor can size prompt-KV slots without loading the VAE.
     """
-    import hashlib
-    import os
-    import tempfile
-
-    key = hashlib.sha1(str(model_id or "default").encode("utf-8")).hexdigest()[:16]
-    return os.path.join(tempfile.gettempdir(), "vllm_omni_ming_voice_meta", f"{key}.json")
-
-
-def write_ming_voice_meta(model_id: str | None, meta: dict) -> None:
-    """Atomically persist ``{voice_name: {prompt_text, prompt_wav_len, spk_emb_count}}``."""
-    import json
-    import os
-
-    path = ming_voice_meta_path(model_id)
-    try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(meta, f)
-        os.replace(tmp, path)
-    except Exception as exc:  # pragma: no cover — best effort
-        logger.warning("Failed to write Ming voice meta to %s: %s", path, exc)
-
-
-def load_ming_voice_meta(model_id: str | None) -> dict:
-    """Load the voice-prompt sidecar; returns ``{}`` when absent/unreadable."""
-    import json
-
-    try:
-        with open(ming_voice_meta_path(model_id)) as f:
-            return json.load(f)
-    except Exception:
-        return {}
+    samples_per_frame = int(hop_size) * max(1, int(vae_patch_size)) * int(patch_size)
+    if samples_per_frame <= 0 or num_samples <= 0:
+        return 0
+    return -(-int(num_samples) // samples_per_frame)  # ceil division
 
 
 ########################################################################

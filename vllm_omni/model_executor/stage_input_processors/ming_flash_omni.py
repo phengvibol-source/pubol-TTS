@@ -15,6 +15,9 @@ from vllm.inputs import TextPrompt
 
 from vllm_omni.inputs.data import OmniTokensPrompt
 from vllm_omni.model_executor.models.ming_flash_omni.prompt_utils import (
+    DEFAULT_MAX_TEXT_LENGTH,
+)
+from vllm_omni.model_executor.models.ming_flash_omni.prompt_utils import (
     DEFAULT_PROMPT as MING_DEFAULT_PROMPT,
 )
 from vllm_omni.model_executor.models.ming_flash_omni.text_processing import (
@@ -121,20 +124,6 @@ def get_ming_talker_tokenizer(container: Any | None) -> Any | None:
     return tokenizer
 
 
-def _coerce_int_list(value: Any) -> list[int] | None:
-    if value is None:
-        return None
-    if hasattr(value, "tolist"):
-        value = value.tolist()
-    if not isinstance(value, (list, tuple)):
-        return None
-    try:
-        ids = [int(x) for x in value]
-    except (TypeError, ValueError):
-        return None
-    return ids or None
-
-
 def _infer_prompt_wav_len(additional_info: dict[str, Any]) -> int:
     for key in ("native_talker_prompt_wav_len", "prompt_wav_len"):
         raw_len = additional_info.get(key)
@@ -188,23 +177,8 @@ def build_ming_talker_prompt_token_ids_for_info(
 ) -> list[int] | None:
     """Build exact Ming talker prompt slots from request metadata.
 
-    Returns ``None`` when no tokenizer or explicit slot override is available.
+    Returns ``None`` when no tokenizer is available.
     """
-    explicit_ids = _coerce_int_list(
-        additional_info.get("native_talker_prompt_token_ids", additional_info.get("prompt_token_ids"))
-    )
-    if explicit_ids is not None:
-        return explicit_ids
-
-    explicit_len = additional_info.get("native_talker_prompt_len")
-    if explicit_len is not None:
-        try:
-            prompt_len = int(explicit_len)
-        except (TypeError, ValueError):
-            prompt_len = 0
-        if prompt_len > 0:
-            return [0] * prompt_len
-
     if tokenizer is None:
         return None
 
@@ -218,15 +192,14 @@ def build_ming_talker_prompt_token_ids_for_info(
         instruction = additional_info.get("instruction", None)
         use_zero_spk_emb = bool(additional_info.get("use_zero_spk_emb", False))
 
-    max_text_length = int(additional_info.get("max_text_length", 50))
+    max_text_length = int(additional_info.get("max_text_length", DEFAULT_MAX_TEXT_LENGTH))
     segment = _first_tts_segment(str(text or ""), max_text_length)
     from vllm_omni.model_executor.models.ming_flash_omni.talker_module import (
         build_tts_prompt_token_ids,
     )
 
-    # Preset metadata resolved from the talker's sidecar (see
-    # stamp_ming_talker_voice_meta) overrides the request fields so the
-    # slot count includes the preset's prompt_wav frames.
+    # Preset metadata (see stamp_ming_talker_voice_meta) overrides the request
+    # fields so the slot count includes the preset's prompt_wav frames.
     native_prompt_text = additional_info.get("native_talker_prompt_text")
     prompt_text = native_prompt_text if native_prompt_text is not None else additional_info.get("prompt_text", None)
     native_spk_count = additional_info.get("native_talker_spk_emb_count")
@@ -250,12 +223,10 @@ def stamp_ming_talker_voice_meta(request_info: dict[str, Any], *, stage_client: 
     """Record voice-preset prompt metadata onto the talker request.
 
     On the native-paged path the input processor must reserve prompt-KV slots
-    that include the preset's prompt_wav frames, whose length is only known
-    after the talker's AudioVAE runs. The talker publishes those lengths in a
-    sidecar at init; here we read them and stamp ``native_talker_*`` onto the
-    request. Their presence is also the signal the talker uses to decide
-    whether to inject the preset — if the sidecar is missing nothing is
-    stamped and the talker safely falls back to no preset (matching slots).
+    covering the preset's prompt_wav frames, which ``resolve_voice_preset_meta``
+    derives from the manifest and wav headers. The stamps are also the signal
+    the talker uses to decide whether to inject the preset: if none resolves,
+    nothing is stamped and the talker falls back to no preset (matching slots).
     """
     if request_info.get("native_talker_prompt_wav_len") is not None:
         return
@@ -268,9 +239,9 @@ def stamp_ming_talker_voice_meta(request_info: dict[str, Any], *, stage_client: 
     model_config = _resolve_model_config(stage_client)
     model_id = getattr(model_config, "model", None) if model_config is not None else None
 
-    from vllm_omni.model_executor.models.ming_flash_omni.talker_module import load_ming_voice_meta
+    from vllm_omni.model_executor.models.ming_flash_omni.voice_presets import resolve_voice_preset_meta
 
-    meta = load_ming_voice_meta(model_id).get(voice_name)
+    meta = resolve_voice_preset_meta(model_id).get(voice_name)
     if not meta:
         return
     request_info["native_talker_prompt_wav_len"] = int(meta.get("prompt_wav_len", 0))
@@ -749,7 +720,7 @@ def _build_talker_inputs(
             "prompt_text": additional_info.get("prompt_text", None),
             "prompt_wav_lat": additional_info.get("prompt_wav_lat", None),
             "prompt_wav_emb": additional_info.get("prompt_wav_emb", None),
-            "max_text_length": additional_info.get("max_text_length", 50),
+            "max_text_length": additional_info.get("max_text_length", DEFAULT_MAX_TEXT_LENGTH),
         }
 
         stamp_ming_talker_voice_meta(talker_info, stage_client=stage_client)

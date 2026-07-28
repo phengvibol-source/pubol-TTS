@@ -33,6 +33,7 @@ from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
 from vllm_omni.transformers_utils.configs.ming_flash_omni import MingFlashOmniTalkerConfig
 
+from .prompt_utils import DEFAULT_MAX_TEXT_LENGTH
 from .prompt_utils import DEFAULT_PROMPT as MING_DEFAULT_PROMPT
 from .talker_module import CFM, Aggregator, DiT, MingAudioGenerator, build_tts_input
 from .talker_request_state import (
@@ -551,13 +552,15 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             if is_prefill:
                 params = self._resolve_generation_params(info_dict)
                 voice = self._resolve_voice(info_dict)
-                max_steps = self._native_prefill_max_steps(info_dict, params)
+                text, segments = self._resolve_prefill_segments(info_dict, params)
+                max_steps = self._native_prefill_max_steps(text, segments, params)
                 embeds = self._build_native_prefill_embeds(
                     input_ids=input_ids,
                     input_embeds=input_embeds,
                     info_dict=info_dict,
                     params=params,
                     voice=voice,
+                    segments=segments,
                 )
                 if req_id in self.state_manager:
                     if num_computed_tokens <= 0:
@@ -735,6 +738,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         info_dict: dict[str, Any],
         params: _GenerationParams,
         voice: _VoiceContext,
+        segments: list[str],
     ) -> torch.Tensor:
         provided = info_dict.get("prefill_embeds", info_dict.get("inputs_embeds"))
         if isinstance(provided, torch.Tensor):
@@ -746,30 +750,27 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
                 prompt_len=int(info_dict.get("_omni_prompt_len", input_ids.reshape(-1).shape[0]) or 0),
             )
 
-        text = str(info_dict.get("text", "") or "")
-        if text:
+        if segments:
             spk_emb = self._project_spk_emb(voice.spk_emb, voice.already_projected, params.use_zero_spk_emb)
-            segments = segment_and_normalize(text, max_length=params.max_text_length)
-            if segments:
-                built, _ = build_tts_input(
-                    tokenizer=self.tokenizer,
-                    embed_tokens=self._input_embedder(),
-                    device=input_ids.device,
-                    dtype=torch.bfloat16,
-                    text=segments[0],
-                    prompt=params.prompt,
-                    spk_emb=spk_emb,
-                    instruction=params.instruction,
-                    prompt_text=voice.prompt_text,
-                    prompt_wav_emb=voice.prompt_wav_emb,
-                )
-                return self._coerce_scheduled_embeds(
-                    input_ids=input_ids,
-                    input_embeds=input_embeds,
-                    provided=built,
-                    offset=int(info_dict.get("_omni_num_computed_tokens", 0) or 0),
-                    prompt_len=int(info_dict.get("_omni_prompt_len", input_ids.reshape(-1).shape[0]) or 0),
-                )
+            built, _ = build_tts_input(
+                tokenizer=self.tokenizer,
+                embed_tokens=self._input_embedder(),
+                device=input_ids.device,
+                dtype=torch.bfloat16,
+                text=segments[0],
+                prompt=params.prompt,
+                spk_emb=spk_emb,
+                instruction=params.instruction,
+                prompt_text=voice.prompt_text,
+                prompt_wav_emb=voice.prompt_wav_emb,
+            )
+            return self._coerce_scheduled_embeds(
+                input_ids=input_ids,
+                input_embeds=input_embeds,
+                provided=built,
+                offset=int(info_dict.get("_omni_num_computed_tokens", 0) or 0),
+                prompt_len=int(info_dict.get("_omni_prompt_len", input_ids.reshape(-1).shape[0]) or 0),
+            )
 
         return self._coerce_scheduled_embeds(input_ids=input_ids, input_embeds=input_embeds, provided=None)
 
@@ -814,13 +815,22 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             pad = torch.zeros(pad_rows, self.hidden_size, device=input_ids.device, dtype=self.dtype)
         return torch.cat([embeds, pad], dim=0).contiguous()
 
-    def _native_prefill_max_steps(self, info_dict: dict[str, Any], params: _GenerationParams) -> int:
-        """Apply Ming's duration cap to the native-paged request state."""
+    def _resolve_prefill_segments(self, info_dict: dict[str, Any], params: _GenerationParams) -> tuple[str, list[str]]:
+        """Segment a prefill row's text once, for both the embeds and the step cap.
+
+        Segmenting separately in each consumer would let the prefill length and
+        the duration cap drift apart on any change to the segmenter.
+        """
         text = str(info_dict.get("text", "") or "")
+        if not text:
+            return "", []
+        return text, segment_and_normalize(text, max_length=params.max_text_length)
+
+    def _native_prefill_max_steps(self, text: str, segments: list[str], params: _GenerationParams) -> int:
+        """Apply Ming's duration cap to the native-paged request state."""
         if not text:
             return params.max_steps
 
-        segments = segment_and_normalize(text, max_length=params.max_text_length)
         segment = segments[0] if segments else text
         duration_capped_steps = getattr(self.audio_generator, "duration_capped_steps", None)
         if not callable(duration_capped_steps):
@@ -964,7 +974,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
                     additional_info.get("request_seed", additional_info.get("seed")),
                 )
             ),
-            max_text_length=int(additional_info.get("max_text_length", 50)),
+            max_text_length=int(additional_info.get("max_text_length", DEFAULT_MAX_TEXT_LENGTH)),
             stream_decode=bool(additional_info.get("stream_decode", True)),
         )
 
@@ -977,12 +987,9 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
 
         voice_name = additional_info.get("voice_name", None)
         # Native-paged scheduling reserves prompt-KV slots before preprocess
-        # runs, so the prefill embeds must not exceed them. A preset's
-        # prompt_wav length is only known after the AudioVAE runs, so the stage
-        # input processor sizes the slots from the sidecar the talker publishes
-        # at init and signals it via ``native_talker_prompt_wav_len``. Inject
-        # the preset only when that signal is present (non-native always
-        # injects); otherwise fall back to no preset so slots still match.
+        # runs, so the prefill embeds must not exceed them. Inject the preset
+        # only when the input processor signalled that it sized the slots for
+        # one (non-native always injects); otherwise fall back to no preset.
         native_slots_reserved = additional_info.get("native_talker_prompt_wav_len") is not None
         if voice_name and spk_emb is None and voice_name in self.voice_presets and native_slots_reserved:
             preset = self.voice_presets.get(voice_name) or {}

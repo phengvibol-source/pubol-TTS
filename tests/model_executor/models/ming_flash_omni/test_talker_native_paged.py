@@ -170,13 +170,25 @@ def test_build_prompt_slots_use_native_voice_metadata():
     assert tokenizer.encode("reference text")[0] in ids
 
 
-def test_stamp_ming_talker_voice_meta_reads_sidecar(monkeypatch):
-    from vllm_omni.model_executor.models.ming_flash_omni import talker_module
+def test_ming_prompt_wav_len_matches_audio_vae_frame_count():
+    from vllm_omni.model_executor.models.ming_flash_omni.talker_module import ming_prompt_wav_len
+
+    # 320 samples/latent * 4 latents/patch * 2 patches/token = 2560 samples/token.
+    geometry = {"hop_size": 320, "vae_patch_size": 4, "patch_size": 2}
+    assert ming_prompt_wav_len(2560, **geometry) == 1
+    # Partial groups are zero-padded up to a whole token, matching _build_wav_embeddings.
+    assert ming_prompt_wav_len(2561, **geometry) == 2
+    assert ming_prompt_wav_len(5120, **geometry) == 2
+    assert ming_prompt_wav_len(0, **geometry) == 0
+
+
+def test_stamp_ming_talker_voice_meta_derives_preset_geometry(monkeypatch):
+    from vllm_omni.model_executor.models.ming_flash_omni import voice_presets
 
     monkeypatch.setattr(
-        talker_module,
-        "load_ming_voice_meta",
-        lambda model_id: {
+        voice_presets,
+        "resolve_voice_preset_meta",
+        lambda model_id, download_dir=None: {
             "DB30": {
                 "prompt_text": "reference text",
                 "prompt_wav_len": 5,
