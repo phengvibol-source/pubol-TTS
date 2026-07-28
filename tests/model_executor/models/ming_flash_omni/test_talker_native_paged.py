@@ -182,6 +182,47 @@ def test_ming_prompt_wav_len_matches_audio_vae_frame_count():
     assert ming_prompt_wav_len(0, **geometry) == 0
 
 
+def test_load_voice_manifest_entries_normalizes_single_and_multi_clip(tmp_path):
+    from vllm_omni.model_executor.models.ming_flash_omni.voice_presets import _load_voice_manifest_entries
+
+    (tmp_path / "voice_name.json").write_text(
+        '{"A": {"prompt_wav_path": " a.wav ", "prompt_text": "ta"}, '
+        '"B": {"prompt_wav_path": ["b1.wav", "/abs/b2.wav"]}, '
+        '"C": {"prompt_text": "no wav"}}'
+    )
+
+    entries = _load_voice_manifest_entries(str(tmp_path / "voice_name.json"), str(tmp_path))
+
+    # Paths are stripped and made absolute, exactly as VoicePresetRegistry.register does.
+    assert entries == [
+        ("A", [str(tmp_path / "a.wav")], "ta"),
+        ("B", [str(tmp_path / "b1.wav"), "/abs/b2.wav"], ""),
+    ]
+
+
+def test_resolve_voice_preset_meta_sums_multi_clip_samples(tmp_path, monkeypatch):
+    sf = pytest.importorskip("soundfile")
+    np = pytest.importorskip("numpy")
+    from vllm_omni.model_executor.models.ming_flash_omni import voice_presets
+
+    # 2560 samples/token; two clips of 3000 + 1600 = 4600 -> ceil(4600/2560) = 2 tokens.
+    for name, frames in (("c1.wav", 3000), ("c2.wav", 1600)):
+        sf.write(str(tmp_path / name), np.zeros(frames, dtype="float32"), 16000)
+    (tmp_path / "voice_name.json").write_text(
+        '{"DB30": {"prompt_wav_path": ["c1.wav", "c2.wav"], "prompt_text": "ref"}}'
+    )
+
+    monkeypatch.setattr(
+        voice_presets, "_locate_voice_manifest", lambda *_: (str(tmp_path / "voice_name.json"), str(tmp_path))
+    )
+    monkeypatch.setattr(voice_presets, "_resolve_prompt_wav_geometry", lambda *_: (16000, 320, 4, 2))
+    monkeypatch.setattr(voice_presets, "_resolve_spkemb_path", lambda *_: "campplus.onnx")
+
+    meta = voice_presets.resolve_voice_preset_meta.__wrapped__(str(tmp_path))
+
+    assert meta == {"DB30": {"prompt_text": "ref", "prompt_wav_len": 2, "spk_emb_count": 2}}
+
+
 def test_stamp_ming_talker_voice_meta_derives_preset_geometry(monkeypatch):
     from vllm_omni.model_executor.models.ming_flash_omni import voice_presets
 
@@ -232,6 +273,33 @@ def test_resolve_voice_injects_preset_only_when_slots_were_reserved():
     assert with_slots.prompt_wav_emb is preset["prompt_wav_emb"]
     assert with_slots.prompt_text == "reference"
     assert with_slots.already_projected is True
+
+
+@pytest.mark.parametrize(
+    ("info", "message"),
+    [
+        (
+            {"native_talker_prompt_wav_len": 3},
+            "reserved 3 prompt-wav slots but the registered preset has 4",
+        ),
+        (
+            {"native_talker_prompt_wav_len": 4, "native_talker_spk_emb_count": 2},
+            "reserved 2 speaker-embedding slots but the registered preset has 1",
+        ),
+    ],
+)
+def test_resolve_voice_fails_fast_on_reserved_slot_mismatch(info, message):
+    talker = MingFlashOmniTalkerForConditionalGeneration.__new__(MingFlashOmniTalkerForConditionalGeneration)
+    talker.voice_presets = {
+        "DB30": {
+            "prompt_wav_lat": torch.ones(1, 2, 3),
+            "prompt_wav_emb": torch.ones(1, 4, 5),
+            "spk_emb": [torch.ones(1, 6)],
+        }
+    }
+
+    with pytest.raises(ValueError, match=message):
+        talker._resolve_voice({"voice_name": "DB30", **info})
 
 
 def test_audio_finalize_delays_stop_until_next_scheduler_step():

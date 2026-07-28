@@ -28,14 +28,22 @@ from vllm.sequence import IntermediateTensors
 
 from vllm_omni.model_executor.custom_process_mixin import CustomProcessMixin
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
-from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAE, AudioVAEConfig
+from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAE
 from vllm_omni.model_executor.models.output_templates import OmniOutput
 from vllm_omni.model_executor.models.utils import add_prefix_to_loaded_weights
 from vllm_omni.transformers_utils.configs.ming_flash_omni import MingFlashOmniTalkerConfig
 
 from .prompt_utils import DEFAULT_MAX_TEXT_LENGTH
 from .prompt_utils import DEFAULT_PROMPT as MING_DEFAULT_PROMPT
-from .talker_module import CFM, Aggregator, DiT, MingAudioGenerator, build_tts_input
+from .talker_module import (
+    CFM,
+    Aggregator,
+    DiT,
+    MingAudioGenerator,
+    build_tts_input,
+    resolve_audio_vae_config,
+    resolve_ming_talker_config,
+)
 from .talker_request_state import (
     MingTalkerRequestState,
     MingTalkerStateManager,
@@ -202,31 +210,17 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         """Resolve MingFlashOmniTalkerConfig when the root config is not one.
 
         This happens in standalone TTS mode where hf_config is BailingMM2Config.
+        Probing is shared with the prompt-wav geometry derivation
+        (``resolve_ming_talker_config``) so both read the same config.
         """
-        # If the root config wraps a talker_config, use it
-        talker_config = getattr(config, "talker_config", None)
-        if isinstance(talker_config, MingFlashOmniTalkerConfig):
-            return talker_config
-
-        # Try loading from talker/config.json
-        if os.path.isdir(talker_dir):
-            try:
-                resolved = MingFlashOmniTalkerConfig.from_pretrained(talker_dir)
-                logger.info("Resolved talker config from %s", talker_dir)
-                return resolved
-            except Exception:
-                pass
-
-        try:
-            resolved = MingFlashOmniTalkerConfig.from_pretrained(model_path, subfolder="talker", trust_remote_code=True)
-            logger.info("Resolved talker config from %s/talker (HF hub)", model_path)
-            return resolved
-        except Exception as e:
+        resolved = resolve_ming_talker_config(config, talker_dir, model_path)
+        if resolved is None:
             raise ValueError(
                 f"Cannot resolve MingFlashOmniTalkerConfig. The root config "
                 f"is {type(config).__name__}, and talker/config.json was not "
-                f"found at {talker_dir} or via HF hub: {e}"
-            ) from e
+                f"found at {talker_dir} or via HF hub"
+            )
+        return resolved
 
     @staticmethod
     def _resolve_llm_config(config: MingFlashOmniTalkerConfig, talker_dir: str, model_path: str) -> Qwen2Config:
@@ -260,33 +254,22 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
         """Initialize AudioVAE and return (vae, weight_source).
 
         weight_source is either a local directory path (str) or an
-        (repo_id, subfolder) tuple for HF hub downloads, or None.
+        (repo_id, subfolder) tuple for HF hub downloads, or None. Config
+        probing is shared with the prompt-wav geometry derivation
+        (``resolve_audio_vae_config``) so both agree on which VAE applies.
         """
-        vae_path = config.audio_vae_path or os.path.join(talker_dir, "vae")
-
-        # Try local directory first
-        if os.path.isdir(vae_path):
-            try:
-                vae_config = AudioVAEConfig.from_pretrained(vae_path)
-                vae = AudioVAE(vae_config)
-                logger.info("Initialized AudioVAE from %s (sr=%d)", vae_path, vae_config.sample_rate)
-                return vae, vae_path
-            except Exception as e:
-                logger.warning("Failed to initialize AudioVAE from %s: %s", vae_path, e)
-                return None, None
-
-        # HF hub fallback
-        for subfolder in ("talker/vae", "vae"):
-            try:
-                vae_config = AudioVAEConfig.from_pretrained(model_path, subfolder=subfolder, trust_remote_code=True)
-                vae = AudioVAE(vae_config)
-                logger.info(f"Initialized AudioVAE from {model_path}/{subfolder}")
-                return vae, (model_path, subfolder)
-            except Exception:
-                continue
-
-        logger.info("AudioVAE not found at %s; waveform decoding unavailable", vae_path)
-        return None, None
+        resolved = resolve_audio_vae_config(config.audio_vae_path, talker_dir, model_path)
+        if resolved is None:
+            logger.info("AudioVAE not found; waveform decoding unavailable")
+            return None, None
+        vae_config, weight_source = resolved
+        try:
+            vae = AudioVAE(vae_config)
+        except Exception as e:
+            logger.warning("Failed to initialize AudioVAE from %s: %s", weight_source, e)
+            return None, None
+        logger.info("Initialized AudioVAE from %s (sr=%d)", weight_source, vae_config.sample_rate)
+        return vae, weight_source
 
     def sample(self, logits: torch.Tensor, sampling_metadata):
         return None
@@ -996,6 +979,7 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             prompt_wav_lat = preset.get("prompt_wav_lat")
             prompt_wav_emb = preset.get("prompt_wav_emb")
             spk_emb = preset.get("spk_emb")
+            self._check_reserved_preset_slots(voice_name, additional_info, prompt_wav_emb, spk_emb)
             already_projected = True
             if prompt_text is None:
                 prompt_text = preset.get("prompt_text")
@@ -1007,6 +991,38 @@ class MingFlashOmniTalkerForConditionalGeneration(nn.Module, CustomProcessMixin)
             prompt_wav_emb=prompt_wav_emb,
             already_projected=already_projected,
         )
+
+    @staticmethod
+    def _check_reserved_preset_slots(
+        voice_name: str,
+        additional_info: dict[str, Any],
+        prompt_wav_emb: torch.Tensor | None,
+        spk_emb: Any,
+    ) -> None:
+        """Fail fast when a preset disagrees with the slots reserved for it.
+
+        The input processor sized prompt-KV slots from the config-derived
+        geometry. If the registered preset differs, the prefill embeds would be
+        silently truncated or padded (prompt_wav) or the speaker embeddings
+        would land in the wrong ``<|vision_start|>`` slots, so refuse instead.
+        """
+        stamped_wav = int(additional_info["native_talker_prompt_wav_len"])
+        actual_wav = int(prompt_wav_emb.size(1)) if prompt_wav_emb is not None else 0
+        if stamped_wav != actual_wav:
+            raise ValueError(
+                f"Voice preset '{voice_name}': the input processor reserved {stamped_wav} "
+                f"prompt-wav slots but the registered preset has {actual_wav} frames"
+            )
+
+        stamped_spk = additional_info.get("native_talker_spk_emb_count")
+        if stamped_spk is None:
+            return
+        actual_spk = len(spk_emb) if isinstance(spk_emb, list) else (0 if spk_emb is None else 1)
+        if int(stamped_spk) != actual_spk:
+            raise ValueError(
+                f"Voice preset '{voice_name}': the input processor reserved {int(stamped_spk)} "
+                f"speaker-embedding slots but the registered preset has {actual_spk}"
+            )
 
     def _input_embedder(self):
         if hasattr(self.model, "get_input_embeddings"):

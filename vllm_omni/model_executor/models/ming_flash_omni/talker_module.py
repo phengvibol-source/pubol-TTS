@@ -20,6 +20,9 @@
 # GLIDE: https://github.com/openai/glide-text2im
 # MAE: https://github.com/facebookresearch/mae/blob/main/models_mae.py
 # --------------------------------------------------------
+import os
+from typing import Any
+
 import torch
 import torch.nn as nn
 from transformers import PreTrainedTokenizerBase, Qwen2Config
@@ -27,7 +30,7 @@ from vllm.logger import init_logger
 from x_transformers.x_transformers import RotaryEmbedding
 
 from vllm_omni.model_executor.layers.timestep_embedding import DiTTimestepEmbedding
-from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAE
+from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAE, AudioVAEConfig
 from vllm_omni.model_executor.models.common.ming.dit import CondEmbedder, DiTBlock, FinalLayer, get_epss_timesteps
 from vllm_omni.model_executor.models.common.ming.fm import apply_sway_sampling, integrate_cfm_steps
 
@@ -510,6 +513,57 @@ def ming_prompt_wav_len(
     if samples_per_frame <= 0 or num_samples <= 0:
         return 0
     return -(-int(num_samples) // samples_per_frame)  # ceil division
+
+
+def resolve_ming_talker_config(root_config: Any, talker_dir: str, model_path: str) -> Any | None:
+    """Resolve ``MingFlashOmniTalkerConfig``, or ``None`` when nothing loads.
+
+    Shared by the talker's own init and the prompt-wav geometry derivation so
+    the two probe the same locations in the same order. ``root_config`` is the
+    in-memory config to prefer when it already wraps a talker config; pass
+    ``None`` from callers that only have a model path.
+    """
+    from vllm_omni.transformers_utils.configs.ming_flash_omni import MingFlashOmniTalkerConfig
+
+    wrapped = getattr(root_config, "talker_config", None)
+    if isinstance(wrapped, MingFlashOmniTalkerConfig):
+        return wrapped
+
+    if os.path.isdir(talker_dir):
+        try:
+            return MingFlashOmniTalkerConfig.from_pretrained(talker_dir)
+        except Exception:
+            pass
+    try:
+        return MingFlashOmniTalkerConfig.from_pretrained(model_path, subfolder="talker", trust_remote_code=True)
+    except Exception as e:
+        logger.info("Could not resolve talker config from %s or %s/talker: %s", talker_dir, model_path, e)
+        return None
+
+
+def resolve_audio_vae_config(
+    audio_vae_path: str | None, talker_dir: str, model_path: str
+) -> tuple[AudioVAEConfig, str | tuple[str, str]] | None:
+    """Resolve the AudioVAE config and where its weights live.
+
+    Returns ``(config, source)`` where source is a local directory or an
+    ``(repo_id, subfolder)`` HF hub tuple. Shared by the talker's VAE init and
+    the prompt-wav geometry derivation so the two can never disagree about
+    which config applies.
+    """
+    vae_path = audio_vae_path or os.path.join(talker_dir, "vae")
+    if os.path.isdir(vae_path):
+        try:
+            return AudioVAEConfig.from_pretrained(vae_path), vae_path
+        except Exception as e:
+            logger.warning("Failed to load AudioVAE config from %s: %s", vae_path, e)
+    for subfolder in ("talker/vae", "vae"):
+        try:
+            config = AudioVAEConfig.from_pretrained(model_path, subfolder=subfolder, trust_remote_code=True)
+            return config, (model_path, subfolder)
+        except Exception:
+            continue
+    return None
 
 
 ########################################################################

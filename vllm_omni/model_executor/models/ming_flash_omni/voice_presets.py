@@ -19,7 +19,12 @@ from vllm.logger import init_logger
 from vllm_omni.model_executor.model_loader.weight_utils import download_weights_from_hf_specific
 
 from .spk_embedding import SpkembExtractor
-from .talker_module import ming_prompt_wav_len, resample
+from .talker_module import (
+    ming_prompt_wav_len,
+    resample,
+    resolve_audio_vae_config,
+    resolve_ming_talker_config,
+)
 
 if TYPE_CHECKING:
     from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAE
@@ -57,43 +62,51 @@ def _locate_voice_manifest(talker_dir: str, model_path: str, download_dir: str |
     return None, None
 
 
-def _first_resolvable_config(config_cls: Any, candidates: list[tuple[str, str | None]]) -> Any | None:
-    """First config that loads from ``(path, subfolder)`` candidates, else ``None``."""
-    for path, subfolder in candidates:
-        try:
-            if subfolder is None:
-                return config_cls.from_pretrained(path)
-            return config_cls.from_pretrained(path, subfolder=subfolder, trust_remote_code=True)
-        except Exception:
+def _load_voice_manifest_entries(voice_json_path: str, base_dir: str | None) -> list[tuple[str, list[str], str]]:
+    """Read voice_name.json into ``(name, absolute wav paths, prompt_text)`` rows.
+
+    ``prompt_wav_path`` may be a single path or a list; multi-clip presets are
+    concatenated by ``register``. Parsing here rather than in each consumer
+    keeps the registry and the derived metadata over the same wav set.
+    """
+    with open(voice_json_path) as f:
+        voice_dict = json.load(f)
+
+    entries: list[tuple[str, list[str], str]] = []
+    for name, info in voice_dict.items():
+        raw = info.get("prompt_wav_path") or []
+        if isinstance(raw, str):
+            raw = [raw]
+        # ``register`` strips paths, so strip here too or the two sides would
+        # resolve a whitespace-padded manifest entry differently.
+        paths = [p.strip() for p in raw if isinstance(p, str) and p.strip()]
+        paths = [p if os.path.isabs(p) or not base_dir else os.path.join(base_dir, p) for p in paths]
+        if not paths:
+            logger.warning("Voice preset '%s' has no prompt_wav_path, skipping", name)
             continue
-    return None
+        entries.append((name, paths, info.get("prompt_text", "") or ""))
+    return entries
 
 
 def _resolve_prompt_wav_geometry(talker_dir: str, model_path: str) -> tuple[int, int, int, int] | None:
     """Return ``(vae_sample_rate, hop_size, vae_patch_size, patch_size)`` from config JSON.
 
-    Candidates mirror the talker's own config resolution so both processes read
-    the same files; no weights are loaded.
+    Uses the talker's own config resolvers so both processes read the same
+    files; no weights are loaded. The talker prefers an in-memory talker config
+    when the root config wraps one, which this cannot see — a divergence there
+    is caught by ``_verify_derived_meta`` at init and by the slot check in
+    ``_resolve_voice`` per request.
     """
-    from vllm_omni.model_executor.models.common.ming.audio_vae import AudioVAEConfig
-    from vllm_omni.transformers_utils.configs.ming_flash_omni import MingFlashOmniTalkerConfig
-
-    talker_config = _first_resolvable_config(
-        MingFlashOmniTalkerConfig,
-        [*([(talker_dir, None)] if os.path.isdir(talker_dir) else []), (model_path, "talker")],
-    )
+    talker_config = resolve_ming_talker_config(None, talker_dir, model_path)
     if talker_config is None:
         logger.info("Could not resolve talker config for prompt-wav geometry")
         return None
 
-    vae_path = talker_config.audio_vae_path or os.path.join(talker_dir, "vae")
-    vae_config = _first_resolvable_config(
-        AudioVAEConfig,
-        [*([(vae_path, None)] if os.path.isdir(vae_path) else []), (model_path, "talker/vae"), (model_path, "vae")],
-    )
-    if vae_config is None:
+    resolved = resolve_audio_vae_config(talker_config.audio_vae_path, talker_dir, model_path)
+    if resolved is None:
         logger.info("Could not resolve AudioVAE config for prompt-wav geometry")
         return None
+    vae_config, _ = resolved
 
     enc_kwargs = vae_config.enc_kwargs or {}
     return (
@@ -111,15 +124,21 @@ def _resampled_sample_count(frames: int, orig_sr: int, target_sr: int) -> int:
     return int(frames * (target_sr / orig_sr))
 
 
-def _spkemb_model_available(talker_dir: str, model_path: str) -> bool:
-    """Whether campplus.onnx resolves; it decides if a preset carries a speaker embedding."""
+def _resolve_spkemb_path(talker_dir: str, model_path: str) -> str | None:
+    """Resolve campplus.onnx locally or from the HF hub; ``None`` when absent.
+
+    Shared by the extractor and the derived metadata: whether this resolves
+    decides whether a preset carries speaker embeddings at all, and the two
+    sides must agree or the reserved spk slots won't match the injected ones.
+    """
     for candidate in (talker_dir, model_path):
-        if os.path.isfile(os.path.join(candidate, "campplus.onnx")):
-            return True
+        path = os.path.join(candidate, "campplus.onnx")
+        if os.path.isfile(path):
+            return path
     try:
-        return bool(cached_file(model_path, "campplus.onnx", subfolder="talker"))
+        return cached_file(model_path, "campplus.onnx", subfolder="talker") or None
     except Exception:
-        return False
+        return None
 
 
 @lru_cache(maxsize=8)
@@ -142,32 +161,35 @@ def resolve_voice_preset_meta(model_path: str | None, download_dir: str | None =
     if geometry is None:
         return {}
     vae_sr, hop_size, vae_patch_size, patch_size = geometry
-    spk_emb_count = 1 if _spkemb_model_available(talker_dir, model_path) else 0
-
-    with open(manifest_path) as f:
-        voice_dict = json.load(f)
+    spkemb_available = _resolve_spkemb_path(talker_dir, model_path) is not None
 
     meta: dict[str, dict[str, Any]] = {}
-    for name, info in voice_dict.items():
-        wav_path = info.get("prompt_wav_path", "")
-        if not wav_path:
-            continue
-        if not os.path.isabs(wav_path) and base_dir:
-            wav_path = os.path.join(base_dir, wav_path)
-        try:
-            header = sf.info(wav_path)
-        except Exception as e:
-            logger.warning("Voice preset '%s': cannot read wav header at %s: %s", name, wav_path, e)
+    for name, paths, prompt_text in _load_voice_manifest_entries(manifest_path, base_dir):
+        # ``register`` concatenates the resampled clips and pads the whole once,
+        # so the frame count comes from the summed per-clip sample counts, and
+        # each readable clip contributes one speaker embedding. Clips whose
+        # header cannot be read are skipped on both sides.
+        num_samples = 0
+        num_clips = 0
+        for wav_path in paths:
+            try:
+                header = sf.info(wav_path)
+            except Exception as e:
+                logger.warning("Voice preset '%s': cannot read wav header at %s: %s", name, wav_path, e)
+                continue
+            num_samples += _resampled_sample_count(header.frames, header.samplerate, vae_sr)
+            num_clips += 1
+        if not num_clips:
             continue
         meta[name] = {
-            "prompt_text": info.get("prompt_text", "") or "",
+            "prompt_text": prompt_text,
             "prompt_wav_len": ming_prompt_wav_len(
-                _resampled_sample_count(header.frames, header.samplerate, vae_sr),
+                num_samples,
                 hop_size=hop_size,
                 vae_patch_size=vae_patch_size,
                 patch_size=patch_size,
             ),
-            "spk_emb_count": spk_emb_count,
+            "spk_emb_count": num_clips if spkemb_available else 0,
         }
     return meta
 
@@ -287,22 +309,9 @@ class VoicePresetRegistry:
             logger.info("No voice_name.json found; voice presets unavailable")
             return
 
-        with open(voice_json_path) as f:
-            voice_dict = json.load(f)
-
-        for name, info in voice_dict.items():
-            wav_path = info.get("prompt_wav_path", "")
-            prompt_text = info.get("prompt_text", "")
-            if not wav_path:
-                logger.warning("Voice preset '%s' has no prompt_wav_path, skipping", name)
-                continue
-            if not os.path.isabs(wav_path):
-                wav_path = os.path.join(base_dir, wav_path)
-            if not os.path.isfile(wav_path):
-                logger.warning("Voice preset '%s': wav not found at %s, skipping", name, wav_path)
-                continue
+        for name, paths, prompt_text in _load_voice_manifest_entries(voice_json_path, base_dir):
             try:
-                self.register(name, wav_path, device=device, dtype=dtype)
+                self.register(name, paths, device=device, dtype=dtype)
                 self.registered[name]["prompt_text"] = prompt_text
             except Exception as e:  # pragma: no cover — manifest is best-effort
                 logger.warning("Failed to register voice preset '%s': %s", name, e)
@@ -343,16 +352,9 @@ class VoicePresetRegistry:
     @cached_property
     def _spkemb_extractor(self) -> SpkembExtractor:
         """Lazily resolve the CAMPPlus ONNX extractor."""
-        for candidate in (self._talker_dir, self._model_path):
-            path = os.path.join(candidate, "campplus.onnx")
-            if os.path.isfile(path):
-                extractor = SpkembExtractor(path)
-                logger.info("Initialized SpkembExtractor from %s", path)
-                return extractor
-        try:
-            path = cached_file(self._model_path, "campplus.onnx", subfolder="talker")
-        except Exception as e:
-            raise RuntimeError("campplus.onnx not found. Expected at <model_path>/talker/campplus.onnx") from e
+        path = _resolve_spkemb_path(self._talker_dir, self._model_path)
+        if path is None:
+            raise RuntimeError("campplus.onnx not found. Expected at <model_path>/talker/campplus.onnx")
         extractor = SpkembExtractor(path)
         logger.info("Initialized SpkembExtractor from %s", path)
         return extractor
