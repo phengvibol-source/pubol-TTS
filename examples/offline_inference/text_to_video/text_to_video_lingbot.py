@@ -34,12 +34,30 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fps", type=int, default=24)
     parser.add_argument("--output-type", choices=["pt", "np"], default="pt")
     parser.add_argument("--batch-cfg", action="store_true")
+    parser.add_argument(
+        "--enable-cpu-offload",
+        action="store_true",
+        help="Enable sequential CPU offload for model components.",
+    )
+    parser.add_argument(
+        "--enable-diffusion-pipeline-profiler",
+        action="store_true",
+        help="Report LingBot condition, diffuse, and decode stage durations.",
+    )
     return parser.parse_args()
 
 
 def _peak_memory_mb(output: Any) -> float:
     result = output[0] if isinstance(output, list) and output else output
     return float(getattr(result, "peak_memory_mb", 0.0) or 0.0)
+
+
+def _stage_durations(output: Any) -> dict[str, float]:
+    result = output[0] if isinstance(output, list) and output else output
+    durations = getattr(result, "stage_durations", None)
+    if not isinstance(durations, dict):
+        return {}
+    return {str(name): float(duration) for name, duration in durations.items()}
 
 
 def _extract_video(output: Any) -> Any:
@@ -88,6 +106,8 @@ def main() -> None:
         model_class_name="LingBotVideoPipeline",
         flow_shift=args.flow_shift,
         parallel_config=DiffusionParallelConfig(),
+        enable_cpu_offload=args.enable_cpu_offload,
+        enable_diffusion_pipeline_profiler=args.enable_diffusion_pipeline_profiler,
     )
 
     prompt: dict[str, Any] = {
@@ -116,6 +136,14 @@ def main() -> None:
     peak_mb = _peak_memory_mb(output)
     if peak_mb:
         print(f"Worker peak GPU memory (reserved): {peak_mb:.2f} MiB ({peak_mb / 1024:.2f} GiB)")
+    stage_durations = _stage_durations(output)
+    if stage_durations:
+        print("Pipeline stage durations:")
+        for name, duration in sorted(stage_durations.items()):
+            if name.endswith("_ms"):
+                print(f"  {name}: {duration:.2f} ms")
+            else:
+                print(f"  {name}: {duration:.6f} seconds ({duration * 1000:.2f} ms)")
 
     video = _to_frame_array(_extract_video(output))
     output_path = Path(args.output)
