@@ -21,6 +21,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
     "GLMTTSConfig": "vllm_omni.transformers_utils.configs.glm_tts",
     "VoxCPM2Config": "vllm_omni.transformers_utils.configs.voxcpm2",
     "VoxtralTTSConfig": "vllm_omni.transformers_utils.configs.voxtral_tts",
+    "Vevo2Config": "vllm_omni.transformers_utils.configs.vevo2",
     "CosyVoice3Config": "vllm_omni.transformers_utils.configs.cosyvoice3",
     "OmniVoiceConfig": "vllm_omni.transformers_utils.configs.omnivoice",
     "BailingMoeV2Config": "vllm_omni.transformers_utils.configs.ming_flash_omni",
@@ -43,6 +44,7 @@ __all__ = [
     "GLMTTSConfig",
     "VoxCPM2Config",
     "VoxtralTTSConfig",
+    "Vevo2Config",
     "CosyVoice3Config",
     "OmniVoiceConfig",
     "BailingMoeV2Config",
@@ -76,5 +78,6 @@ from vllm_omni.transformers_utils.configs import higgs_audio_v3 as _higgs_audio_
 from vllm_omni.transformers_utils.configs import mammoth_moda2 as _mammoth_moda2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import ming_flash_omni as _ming_flash_omni  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import omnivoice as _omnivoice  # noqa: F401, E402
+from vllm_omni.transformers_utils.configs import vevo2 as _vevo2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxcpm2 as _voxcpm2  # noqa: F401, E402
 from vllm_omni.transformers_utils.configs import voxtral_tts as _voxtral_tts  # noqa: F401, E402
