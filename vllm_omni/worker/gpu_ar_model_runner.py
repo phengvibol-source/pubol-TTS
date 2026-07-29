@@ -54,6 +54,33 @@ from vllm_omni.worker.sampling_utils import sanitize_min_tokens_stop_ids
 
 logger = init_logger(__name__)
 
+_OMNI_CONNECTOR_INIT_ARCHS = frozenset(
+    {
+        "Qwen3OmniMoeForConditionalGeneration",
+        "Qwen2_5OmniForConditionalGeneration",
+        "Omni2Speech2SQwen2ForCausalLM",
+        "CovoAudioForConditionalGeneration",
+        "MiMoAudioModel",
+        "Qwen3TTSTalkerForConditionalGeneration",
+        "Qwen3TTSCode2Wav",
+        "CosyVoice3Model",
+        "NemotronDenseForCausalLM",
+        "NemotronHForCausalLM",
+        "DyninOmniForConditionalGeneration",
+        "IndexTTS2TalkerForConditionalGeneration",
+    }
+)
+
+
+def _should_init_runner_omni_connectors(model_config: Any) -> bool:
+    if getattr(model_config, "async_chunk", False):
+        return False
+    stage_archs = set(getattr(model_config, "architectures", None) or ())
+    model_arch_override = getattr(model_config, "model_arch", None)
+    if model_arch_override:
+        stage_archs.add(model_arch_override)
+    return bool(stage_archs & _OMNI_CONNECTOR_INIT_ARCHS) or get_stage_connector_role(model_config) is not None
+
 
 def _to_cpu_contiguous(tensor: torch.Tensor) -> torch.Tensor:
     tensor = tensor.detach()
@@ -313,19 +340,6 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         # separately as `(model_arch, model_stage)` tuples in
         # `omni_scheduling_coordinator._FULL_PAYLOAD_INPUT_STAGES`;
         # forgetting that produces a Stage-1 hang on the consumer.
-        _OMNI_CONNECTOR_INIT_ARCHS = {
-            "Qwen3OmniMoeForConditionalGeneration",
-            "Qwen2_5OmniForConditionalGeneration",
-            "CovoAudioForConditionalGeneration",
-            "MiMoAudioModel",
-            "Qwen3TTSTalkerForConditionalGeneration",
-            "Qwen3TTSCode2Wav",
-            "CosyVoice3Model",
-            "NemotronDenseForCausalLM",
-            "NemotronHForCausalLM",
-            "DyninOmniForConditionalGeneration",
-            "IndexTTS2TalkerForConditionalGeneration",
-        }
         # The stage-level ``model_arch`` override may be blank so the class
         # resolves from the checkpoint's own ``architectures`` (e.g. the Audex
         # TTA/TTS thinker stages, which bind dense on the 2B and NemotronH on
@@ -333,11 +347,7 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         # override — otherwise a blank-override producer stage never creates
         # its worker connector and the sync full-payload flush silently never
         # runs (downstream stage starves on connector input).
-        stage_archs = set(getattr(self.model_config, "architectures", None) or ())
-        model_arch_override = getattr(self.model_config, "model_arch", None)
-        if model_arch_override:
-            stage_archs.add(model_arch_override)
-        if stage_archs & _OMNI_CONNECTOR_INIT_ARCHS or get_stage_connector_role(self.model_config) is not None:
+        if _should_init_runner_omni_connectors(self.model_config):
             self.init_omni_connectors(
                 model_config=self.model_config,
                 kv_transfer_manager=self.kv_transfer_manager,
@@ -979,6 +989,18 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
             scheduled_seq_len=scheduled_seq_len,
         )
         payload.update(mm_payload)
+        for category, qualifier in set(
+            getattr(
+                getattr(self, "model", None),
+                "cumulative_postprocess_output_buffer_keys",
+                (),
+            )
+            or ()
+        ):
+            buffered = self.model_intermediate_buffer.get(rid, {})
+            nested = buffered.get(category) if isinstance(buffered, dict) else None
+            if isinstance(nested, dict) and qualifier in nested:
+                payload.setdefault(category, {})[qualifier] = nested[qualifier]
         return payload
 
     @torch.inference_mode()
