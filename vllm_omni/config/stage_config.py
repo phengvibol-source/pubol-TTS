@@ -562,6 +562,12 @@ _STAGE_RESERVED_KEYS = frozenset(
 
 # Fields on StageDeployConfig that are populated from engine_args dict
 _STAGE_DEPLOY_FIELDS = {f.name: f for f in fields(StageDeployConfig) if f.name not in _STAGE_RESERVED_KEYS}
+_STAGE_SERVICE_ENGINE_FIELDS = frozenset(
+    {
+        "max_generated_image_size",
+        "tts_max_instructions_length",
+    }
+)
 
 
 def deploy_runtime_override_keys() -> frozenset[str]:
@@ -908,14 +914,14 @@ def _build_engine_args(
             stage_deploy_engine_args[k] = v
         stage_deploy_engine_args.update(ds.engine_extras)
         if ps.execution_type == StageExecutionType.DIFFUSION:
-            from vllm_omni.config.omni_config import omni_stage_engine_input_fields
+            from vllm_omni.config.omni_config import omni_stage_raw_input_fields
             from vllm_omni.diffusion.data import (
                 normalize_and_validate_omni_diffusion_kwargs,
             )
 
             normalize_and_validate_omni_diffusion_kwargs(
                 stage_deploy_engine_args,
-                omni_stage_engine_input_fields(),
+                omni_stage_raw_input_fields(),
                 engine_ingress=True,
                 stage_id=ps.stage_id,
             )

@@ -488,7 +488,7 @@ def load_stage_configs_from_yaml(
         # Update base_engine_args with stage-specific engine_args if they exist
         if hasattr(stage_arg, "engine_args") and stage_arg.engine_args is not None:
             if getattr(stage_type, "value", stage_type) == "diffusion":
-                from vllm_omni.config.omni_config import omni_stage_engine_input_fields
+                from vllm_omni.config.omni_config import omni_stage_raw_input_fields
                 from vllm_omni.diffusion.data import (
                     normalize_and_validate_omni_diffusion_kwargs,
                     omni_diffusion_engine_input_fields,
@@ -496,7 +496,7 @@ def load_stage_configs_from_yaml(
 
                 normalize_and_validate_omni_diffusion_kwargs(
                     stage_arg.engine_args,
-                    omni_stage_engine_input_fields()
+                    omni_stage_raw_input_fields()
                     | omni_diffusion_engine_input_fields()
                     | _LEGACY_DIFFUSION_ENGINE_METADATA_FIELDS,
                     engine_ingress=True,
