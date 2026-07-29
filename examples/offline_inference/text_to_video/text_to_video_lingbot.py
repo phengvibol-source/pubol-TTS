@@ -44,6 +44,28 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Report LingBot condition, diffuse, and decode stage durations.",
     )
+    parser.add_argument(
+        "--enforce-eager",
+        action="store_true",
+        help="Disable torch.compile for diagnostics.",
+    )
+    parser.add_argument(
+        "--use-hsdp",
+        action="store_true",
+        help="Shard LingBot transformer weights across multiple GPUs with HSDP.",
+    )
+    parser.add_argument(
+        "--hsdp-shard-size",
+        type=int,
+        default=-1,
+        help="Number of HSDP shard GPUs. Required with --use-hsdp in standalone mode.",
+    )
+    parser.add_argument(
+        "--hsdp-replicate-size",
+        type=int,
+        default=1,
+        help="Number of HSDP replica groups.",
+    )
     return parser.parse_args()
 
 
@@ -105,9 +127,14 @@ def main() -> None:
         model=args.model,
         model_class_name="LingBotVideoPipeline",
         flow_shift=args.flow_shift,
-        parallel_config=DiffusionParallelConfig(),
+        parallel_config=DiffusionParallelConfig(
+            use_hsdp=args.use_hsdp,
+            hsdp_shard_size=args.hsdp_shard_size,
+            hsdp_replicate_size=args.hsdp_replicate_size,
+        ),
         enable_cpu_offload=args.enable_cpu_offload,
         enable_diffusion_pipeline_profiler=args.enable_diffusion_pipeline_profiler,
+        enforce_eager=args.enforce_eager,
     )
 
     prompt: dict[str, Any] = {
