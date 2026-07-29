@@ -904,7 +904,7 @@ def _poll_flag(get_flag, *, timeout=5.0, interval=0.05) -> bool:
     return False
 
 
-def _make_short_lived_process() -> mp.Process:
+def _make_short_lived_process() -> mp.Process:  # noqa: TID251
     """Spawn a real subprocess that exits immediately.
 
     The process must be started with ``"fork"`` (or the platform default)

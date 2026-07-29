@@ -194,6 +194,10 @@ ignore = [
 "torch.cuda.current_device".msg = "Use torch.accelerator.current_device_index"
 "torch.cuda.empty_cache".msg  = "Use torch.accelerator.empty_cache"
 "torch.cuda.synchronize".msg = "Use torch.accelerator.synchronize"
+"multiprocessing.Event".msg = "Use get_mp_context() from vllm.utils.system_utils"
+"multiprocessing.Process".msg = "Use get_mp_context() from vllm.utils.system_utils"
+"multiprocessing.Queue".msg = "Use get_mp_context() from vllm.utils.system_utils"
+"multiprocessing.set_start_method".msg = "Use get_mp_context() from vllm.utils.system_utils"
 
 [tool.mypy]
 python_version = "3.12, 3.13"

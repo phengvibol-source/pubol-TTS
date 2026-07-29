@@ -71,7 +71,7 @@ def _get_coordinator_mp_context() -> multiprocessing.context.BaseContext:
     return multiprocessing.get_context("spawn")
 
 
-def _shutdown_proc(proc: multiprocessing.Process) -> None:
+def _shutdown_proc(proc: multiprocessing.Process) -> None:  # noqa: TID251
     """Best-effort process termination for weakref finalizer."""
     if proc.is_alive():
         proc.terminate()
@@ -110,7 +110,7 @@ class OmniCoordinatorRuntime:
         ctx = _get_coordinator_mp_context()
         parent_conn, child_conn = ctx.Pipe(duplex=False)
 
-        self._proc: multiprocessing.Process = ctx.Process(
+        self._proc: multiprocessing.Process = ctx.Process(  # noqa: TID251
             target=run_omni_coordinator_proc,
             kwargs={
                 "router_zmq_addr": self.router_address,

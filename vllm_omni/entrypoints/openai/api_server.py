@@ -619,7 +619,7 @@ async def build_async_omni(
         # The executor is expected to be mp.
         # Pre-import heavy modules in the forkserver process
         logger.debug("Setup forkserver with pre-imports")
-        multiprocessing.set_start_method("forkserver")
+        multiprocessing.set_start_method("forkserver")  # noqa: TID251
         multiprocessing.set_forkserver_preload(["vllm.v1.engine.async_llm"])
         forkserver.ensure_running()
         logger.debug("Forkserver setup complete!")
