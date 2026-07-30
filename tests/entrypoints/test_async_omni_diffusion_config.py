@@ -13,14 +13,17 @@ from vllm_omni.utils.tracking_parser import TrackingArgumentParser
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def test_default_stage_config_includes_cache_backend():
-    """Ensure cache knobs survive the default diffusion-stage builder."""
+def test_default_stage_config_routes_diffusion_engine_args():
+    """Ensure default diffusion-stage args stay with their actual owner."""
     stage_cfg = AsyncOmniEngine._create_default_diffusion_stage_cfg(
         {
             "cache_backend": "cache_dit",
             "cache_config": '{"Fn_compute_blocks": 2}',
             "vae_use_slicing": True,
             "ulysses_degree": 2,
+            "seed": 7,
+            "kv_cache_dtype": "fp8",
+            "diffusion_kv_cache_dtype": "fp8_e4m3",
         }
     )[0]
 
@@ -31,30 +34,35 @@ def test_default_stage_config_includes_cache_backend():
     assert engine_args["vae_use_slicing"] is True
     assert engine_args["parallel_config"].ulysses_degree == 2
     assert engine_args["model_stage"] == "diffusion"
+    assert "seed" not in engine_args
+    assert "kv_cache_dtype" not in engine_args
+    assert engine_args["diffusion_kv_cache_dtype"] == "fp8_e4m3"
 
 
-def test_default_stage_routes_ar_profiler_away_before_diffusion_build(mocker):
+@pytest.mark.parametrize(
+    ("field_name", "value"),
+    [
+        ("enable_sleep_mod", None),
+        ("kv_cache_dtype", "fp8"),
+        ("seed", 7),
+    ],
+)
+def test_legacy_diffusion_stage_rejects_unowned_field(field_name, value):
+    from vllm_omni.config.config_factory import StageConfigFactory
     from vllm_omni.config.yaml_util import create_config
-    from vllm_omni.diffusion.data import OmniDiffusionConfig
-    from vllm_omni.engine import stage_init_utils
-    from vllm_omni.engine.stage_init_utils import build_diffusion_config, extract_stage_metadata
+    from vllm_omni.engine.stage_init_utils import build_diffusion_config
 
-    stage_dict = AsyncOmniEngine._create_default_diffusion_stage_cfg({"enable_ar_profiler": True})[0]
-    assert "enable_ar_profiler" not in stage_dict["engine_args"]
-
+    stage_dict = StageConfigFactory.create_default_diffusion(
+        {
+            "model": "unused",
+            field_name: value,
+        }
+    )[0]
     stage_cfg = create_config(stage_dict)
-    built = SimpleNamespace(
-        parallel_config=SimpleNamespace(world_size=1),
-        num_gpus=None,
-        cfg_kv_collect_func=None,
-    )
-    from_kwargs = mocker.patch.object(OmniDiffusionConfig, "from_kwargs", return_value=built)
-    mocker.patch.object(stage_init_utils.current_omni_platform, "get_device_count", return_value=1)
+    metadata = SimpleNamespace(stage_id=0, cfg_kv_collect_func=None)
 
-    result = build_diffusion_config("unused", stage_cfg, extract_stage_metadata(stage_cfg))
-
-    assert result is built
-    assert "enable_ar_profiler" not in from_kwargs.call_args.kwargs
+    with pytest.raises(ValueError, match=rf"stage 0.*{field_name}"):
+        build_diffusion_config("unused", stage_cfg, metadata)
 
 
 def test_default_cache_config_used_when_missing():

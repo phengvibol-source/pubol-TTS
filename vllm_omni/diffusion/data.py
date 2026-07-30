@@ -46,70 +46,55 @@ def _move_diffusion_alias(
     normalized: dict[str, Any],
     legacy_name: str,
     canonical_name: str,
-    *,
-    deprecated: bool = False,
 ) -> None:
     legacy_value = normalized.pop(legacy_name, None)
     if legacy_value is None:
         return
     if normalized.get(canonical_name) is not None:
         raise ValueError(f"Diffusion config fields {legacy_name!r} and {canonical_name!r} cannot both be provided.")
-    if deprecated:
-        warnings.warn(
-            f"Diffusion config field {legacy_name!r} is deprecated; use {canonical_name!r}.",
-            FutureWarning,
-            stacklevel=3,
-        )
+    warnings.warn(
+        f"Diffusion config field {legacy_name!r} is deprecated; use {canonical_name!r}.",
+        FutureWarning,
+        stacklevel=3,
+    )
     normalized[canonical_name] = legacy_value
 
 
 def normalize_omni_diffusion_kwargs(
     kwargs: Mapping[str, Any],
-    *,
-    engine_ingress: bool = False,
 ) -> dict[str, Any]:
     """Normalize legacy diffusion kwargs before config construction."""
     normalized = dict(kwargs)
 
-    for legacy, canonical, deprecated in (
-        ("static_lora_scale", "lora_scale", True),
-        ("quantization", "quantization_config", not engine_ingress),
-        ("diffusion_quantization_config", "quantization_config", False),
-        ("max_batch_size", "max_num_seqs", False),
-        ("kv_cache_skip_steps", "diffusion_kv_cache_skip_steps", False),
-        ("kv_cache_skip_layers", "diffusion_kv_cache_skip_layers", False),
+    for legacy, canonical in (
+        ("static_lora_scale", "lora_scale"),
+        ("quantization", "quantization_config"),
+        ("kv_cache_skip_steps", "diffusion_kv_cache_skip_steps"),
+        ("kv_cache_skip_layers", "diffusion_kv_cache_skip_layers"),
     ):
-        _move_diffusion_alias(normalized, legacy, canonical, deprecated=deprecated)
-    if not engine_ingress:
-        _move_diffusion_alias(normalized, "kv_cache_dtype", "diffusion_kv_cache_dtype")
+        _move_diffusion_alias(normalized, legacy, canonical)
+    _move_diffusion_alias(normalized, "kv_cache_dtype", "diffusion_kv_cache_dtype")
 
     # Handle "diffusion_attention_backend" shorthand: merge into
     # diffusion_attention_config before field filtering.
     diffusion_attn_backend = normalized.pop("diffusion_attention_backend", None)
     if diffusion_attn_backend is not None:
+        warnings.warn(
+            "Diffusion config field 'diffusion_attention_backend' is deprecated; use 'diffusion_attention_config'.",
+            FutureWarning,
+            stacklevel=2,
+        )
         existing = normalized.get("diffusion_attention_config")
         normalized["diffusion_attention_config"] = parse_attention_config(
             existing,
             attention_backend=diffusion_attn_backend,
         )
 
-    auxiliary_text_encoder = normalized.pop("auxiliary_text_encoder", None)
-    if auxiliary_text_encoder is not None:
-        extras = dict(normalized.get("extras") or {})
-        if extras.get("auxiliary_text_encoder") is not None:
-            raise ValueError(
-                "Diffusion engine field 'auxiliary_text_encoder' cannot be provided both at the top level and in "
-                "'extras'."
-            )
-        extras["auxiliary_text_encoder"] = auxiliary_text_encoder
-        normalized["extras"] = extras
-
     # Check environment variable as fallback for cache_backend.
     # Support both old DIFFUSION_CACHE_ADAPTER and new DIFFUSION_CACHE_BACKEND.
     if "cache_backend" not in normalized:
         cache_backend = os.environ.get("DIFFUSION_CACHE_BACKEND") or os.environ.get("DIFFUSION_CACHE_ADAPTER")
-        if cache_backend:
-            normalized["cache_backend"] = cache_backend.lower()
+        normalized["cache_backend"] = cache_backend.lower() if cache_backend else "none"
 
     # Convert optional YAML null values to empty containers.
     for key in ("diffusers_load_kwargs", "diffusers_call_kwargs"):
@@ -119,23 +104,18 @@ def normalize_omni_diffusion_kwargs(
     return normalized
 
 
-def normalize_and_validate_omni_diffusion_kwargs(
+def validate_omni_diffusion_kwargs(
     kwargs: Mapping[str, Any],
     allowed_fields: set[str] | frozenset[str],
     *,
-    engine_ingress: bool = False,
     stage_id: int | str | None = None,
-) -> dict[str, Any]:
-    """Normalize aliases, then reject every field without an owner."""
-    normalized = normalize_omni_diffusion_kwargs(kwargs, engine_ingress=engine_ingress)
-    unknown = set(normalized) - allowed_fields
-    if engine_ingress and "kv_cache_dtype" in normalized:
-        unknown.add("kv_cache_dtype")
+) -> None:
+    """Reject every field without an owner."""
+    unknown = set(kwargs) - allowed_fields
     if unknown:
         names = ", ".join(repr(name) for name in sorted(unknown))
         suffix = "" if stage_id is None else f" for stage {stage_id}"
         raise ValueError(f"Unknown diffusion config field(s){suffix}: {names}")
-    return normalized
 
 
 def parse_kv_cache_skip_selector(
@@ -1358,28 +1338,9 @@ class OmniDiffusionConfig:
     @classmethod
     def from_kwargs(cls, **kwargs: Any) -> "OmniDiffusionConfig":
         valid_fields = frozenset(f.name for f in fields(cls))
-        normalized = normalize_and_validate_omni_diffusion_kwargs(kwargs, valid_fields)
+        normalized = normalize_omni_diffusion_kwargs(kwargs)
+        validate_omni_diffusion_kwargs(normalized, valid_fields)
         return cls(**{name: value for name, value in normalized.items() if value is not None})
-
-
-def omni_diffusion_engine_input_fields() -> frozenset[str]:
-    """Raw stage inputs that have a diffusion or parallel-config consumer."""
-    compatibility_fields = {
-        "auxiliary_text_encoder",
-        "diffusion_attention_backend",
-        "diffusion_quantization_config",
-        "kv_cache_skip_layers",
-        "kv_cache_skip_steps",
-        "max_batch_size",
-        "quantization",
-        "static_lora_scale",
-    }
-    return (
-        frozenset(config_field.name for config_field in fields(OmniDiffusionConfig))
-        - {"cfg_kv_collect_func", "scheduler_port"}
-        | frozenset(config_field.name for config_field in fields(DiffusionParallelConfig))
-        | compatibility_fields
-    )
 
 
 @dataclass

@@ -440,22 +440,6 @@ def load_stage_configs_from_model(
     return stage_configs, None
 
 
-_LEGACY_DIFFUSION_ENGINE_METADATA_FIELDS = frozenset(
-    {
-        "async_chunk",
-        "custom_process_next_stage_input_func",
-        "engine_output_type",
-        "has_sampling_extra_args",
-        "hf_config_name",
-        "model_arch",
-        "model_stage",
-        "scheduler_cls",
-        "stage_connector_spec",
-        "worker_type",
-    }
-)
-
-
 def load_stage_configs_from_yaml(
     config_path: str,
     base_engine_args: dict | None = None,
@@ -484,29 +468,14 @@ def load_stage_configs_from_yaml(
     base_engine_args = create_config(base_engine_args)
     for stage_arg in stage_args:
         base_engine_args_tmp = base_engine_args.copy()
-        stage_type = getattr(stage_arg, "stage_type", "llm")
         # Update base_engine_args with stage-specific engine_args if they exist
         if hasattr(stage_arg, "engine_args") and stage_arg.engine_args is not None:
-            if getattr(stage_type, "value", stage_type) == "diffusion":
-                from vllm_omni.config.omni_config import omni_stage_raw_input_fields
-                from vllm_omni.diffusion.data import (
-                    normalize_and_validate_omni_diffusion_kwargs,
-                    omni_diffusion_engine_input_fields,
-                )
-
-                normalize_and_validate_omni_diffusion_kwargs(
-                    stage_arg.engine_args,
-                    omni_stage_raw_input_fields()
-                    | omni_diffusion_engine_input_fields()
-                    | _LEGACY_DIFFUSION_ENGINE_METADATA_FIELDS,
-                    engine_ingress=True,
-                    stage_id=getattr(stage_arg, "stage_id", "unknown"),
-                )
             if prefer_stage_engine_args:
                 merged_engine_args = merge_configs(base_engine_args_tmp, stage_arg.engine_args)
             else:
                 merged_engine_args = merge_configs(stage_arg.engine_args, base_engine_args_tmp)
             base_engine_args_tmp = create_config(merged_engine_args)
+        stage_type = getattr(stage_arg, "stage_type", "llm")
         if hasattr(stage_arg, "runtime") and stage_arg.runtime is not None and stage_type != "diffusion":
             base_engine_args_tmp.async_chunk = global_async_chunk
         stage_arg.engine_args = base_engine_args_tmp

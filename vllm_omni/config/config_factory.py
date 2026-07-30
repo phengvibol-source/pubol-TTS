@@ -25,7 +25,6 @@ from vllm_omni.config.stage_config import (
     PipelineConfig,
     StageConfig,
     StageType,
-    build_diffusion_stage_runtime_overrides,
     build_stage_runtime_overrides,
     load_deploy_config,
     merge_pipeline_deploy,
@@ -548,18 +547,6 @@ class StageConfigFactory:
         Returns:
             List containing a single config dict for the diffusion stage.
         """
-        from vllm_omni.diffusion.data import (
-            normalize_and_validate_omni_diffusion_kwargs,
-            omni_diffusion_engine_input_fields,
-        )
-
-        kwargs = normalize_and_validate_omni_diffusion_kwargs(
-            kwargs,
-            omni_diffusion_engine_input_fields(),
-            engine_ingress=True,
-            stage_id=0,
-        )
-
         # Calculate devices based on parallel config
         devices = "0"
         if "parallel_config" in kwargs:
@@ -620,6 +607,4 @@ class StageConfigFactory:
         server/uvicorn keys are dropped downstream by
         ``filter_dataclass_kwargs(OmniEngineArgs, ...)``.
         """
-        if StageType(stage.stage_type) == StageType.DIFFUSION:
-            return build_diffusion_stage_runtime_overrides(stage.stage_id, cli_overrides)
         return build_stage_runtime_overrides(stage.stage_id, cli_overrides)
