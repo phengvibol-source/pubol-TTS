@@ -70,6 +70,28 @@ Use the same command with `robbyant/lingbot-video-moe-30b-a3b` for the MoE
 checkpoint. Requested frame counts are rounded upward to the causal
 VAE's `4n+1` grid.
 
+The official MoE package also contains an optional second 30B-A3B Transformer
+under `refiner/`. `--run-refiner` loads it through a second native weight
+source and returns only the refined video. For a single-GPU capacity smoke,
+use sequential CPU offload and move the shared VAE out during both denoise
+stages:
+
+```bash
+python examples/offline_inference/text_to_video/text_to_video_lingbot.py \
+  --model robbyant/lingbot-video-moe-30b-a3b \
+  --run-refiner --enable-cpu-offload --offload-vae-during-denoise \
+  --enforce-eager \
+  --height 192 --width 320 --num-frames 9 --num-inference-steps 2 \
+  --refiner-height 192 --refiner-width 320 --refiner-steps 2 \
+  --output lingbot_moe_refined_t2v.mp4
+```
+
+Base and Refiner use independent schedulers and random generators while
+sharing one text encoder, processor, and VAE. The small Refiner dimensions in
+this command are for functional validation; the official high-resolution
+default is `1920x1088`. CPU offload is a capacity feature and adds large
+host-to-device transfers between the two DiTs.
+
 The MoE checkpoint can shard each complete transformer block across two GPUs
 with HSDP. Grouped expert weights stay inside their owning block and are not
 nested-sharded separately:
@@ -86,7 +108,9 @@ HSDP reduces per-GPU transformer weight residency but adds per-block
 all-gather communication. It cannot be combined with tensor parallelism.
 Use `--enforce-eager` when comparing HSDP output against a single-GPU
 correctness baseline; compiled single-GPU and HSDP execution use different
-Inductor graphs and are not expected to be bitwise identical.
+Inductor graphs and are not expected to be bitwise identical. Adding
+`--run-refiner` makes the same HSDP topology shard both outermost DiTs; it does
+not create a separate Refiner-specific sharding implementation.
 
 ### LTX-2
 

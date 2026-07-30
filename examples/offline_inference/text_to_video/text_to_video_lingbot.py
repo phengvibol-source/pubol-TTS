@@ -40,6 +40,11 @@ def parse_args() -> argparse.Namespace:
         help="Enable sequential CPU offload for model components.",
     )
     parser.add_argument(
+        "--offload-vae-during-denoise",
+        action="store_true",
+        help="Temporarily move the shared VAE to CPU during Base denoising.",
+    )
+    parser.add_argument(
         "--enable-diffusion-pipeline-profiler",
         action="store_true",
         help="Report LingBot condition, diffuse, and decode stage durations.",
@@ -66,6 +71,27 @@ def parse_args() -> argparse.Namespace:
         default=1,
         help="Number of HSDP replica groups.",
     )
+    parser.add_argument(
+        "--run-refiner",
+        action="store_true",
+        help="Load and run the optional official LingBot Refiner after Base generation.",
+    )
+    parser.add_argument(
+        "--refiner-model-dir",
+        default=None,
+        help="Optional Refiner model root. Defaults to --model.",
+    )
+    parser.add_argument("--refiner-height", type=int, default=1088)
+    parser.add_argument("--refiner-width", type=int, default=1920)
+    parser.add_argument("--refiner-steps", type=int, default=8)
+    parser.add_argument("--refiner-guidance-scale", type=float, default=3.0)
+    parser.add_argument("--refiner-shift", type=float, default=3.0)
+    parser.add_argument("--refiner-t-thresh", type=float, default=0.85)
+    parser.add_argument("--refiner-sigma-tail-steps", type=int, default=2)
+    parser.add_argument("--refiner-sample-fps", type=int, default=24)
+    parser.add_argument("--refiner-output-fps", type=int, default=24)
+    parser.add_argument("--refiner-max-video-frames", type=int, default=None)
+    parser.add_argument("--refiner-batch-cfg", action="store_true")
     return parser.parse_args()
 
 
@@ -123,9 +149,20 @@ def _to_frame_array(video: Any) -> np.ndarray:
 def main() -> None:
     args = parse_args()
     generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+    model_config: dict[str, Any] = {}
+    if args.run_refiner:
+        model_config["lingbot_refiner"] = {
+            "enabled": True,
+            "model_dir": args.refiner_model_dir,
+            # Keep the mandatory engine warmup on the Base path. The real
+            # request below opts into Refiner explicitly.
+            "default_run": False,
+            "offload_vae_during_denoise": args.offload_vae_during_denoise,
+        }
     omni = Omni(
         model=args.model,
         model_class_name="LingBotVideoPipeline",
+        model_config=model_config,
         flow_shift=args.flow_shift,
         parallel_config=DiffusionParallelConfig(
             use_hsdp=args.use_hsdp,
@@ -141,6 +178,7 @@ def main() -> None:
         "prompt": args.prompt,
         "modalities": ["video"],
         "num_frames": args.num_frames,
+        "fps": args.fps,
     }
     if args.negative_prompt is not None:
         prompt["negative_prompt"] = args.negative_prompt
@@ -153,7 +191,23 @@ def main() -> None:
         guidance_scale=args.guidance_scale,
         generator=generator,
         output_type=args.output_type,
-        extra_args={"batch_cfg": args.batch_cfg, "shift": args.flow_shift},
+        extra_args={
+            "batch_cfg": args.batch_cfg,
+            "offload_vae_during_denoise": args.offload_vae_during_denoise,
+            "shift": args.flow_shift,
+            "run_refiner": args.run_refiner,
+            "refiner_height": args.refiner_height,
+            "refiner_width": args.refiner_width,
+            "refiner_steps": args.refiner_steps,
+            "refiner_guidance_scale": args.refiner_guidance_scale,
+            "refiner_shift": args.refiner_shift,
+            "refiner_t_thresh": args.refiner_t_thresh,
+            "refiner_sigma_tail_steps": args.refiner_sigma_tail_steps,
+            "refiner_sample_fps": args.refiner_sample_fps,
+            "refiner_output_fps": args.refiner_output_fps,
+            "refiner_max_video_frames": args.refiner_max_video_frames,
+            "refiner_batch_cfg": args.refiner_batch_cfg,
+        },
     )
 
     start = time.perf_counter()
@@ -177,7 +231,8 @@ def main() -> None:
     output_path.parent.mkdir(parents=True, exist_ok=True)
     from diffusers.utils import export_to_video
 
-    export_to_video(list(video), str(output_path), fps=args.fps)
+    output_fps = args.refiner_output_fps if args.run_refiner else args.fps
+    export_to_video(list(video), str(output_path), fps=output_fps)
     print(f"Saved generated video to {output_path}")
     omni.close()
 
