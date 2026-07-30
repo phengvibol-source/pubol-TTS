@@ -379,7 +379,6 @@ reasoner/generator components inside the model forward pass.
 | Cosmos3OmniDiffusersPipeline | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | `Cosmos3VFMTransformer`, `Cosmos3LanguageModel` | ✓ | ✓ | ✓ | `"layers"`, `"gen_layers"` |
 
 **Notes:**
-- LingBot's optional Refiner is a second DiT. When enabled at startup, model-level offload keeps Base and Refiner mutually exclusive on GPU; layerwise offload discovers both `blocks` stacks under the generic multi-DiT contract.
 - Model-Level Offloading is expected to be supported by all common diffusion models (DiT and encoders) naturally
 - Layerwise Offloading requires DiT class to define `_layerwise_offload_blocks_attrs` pointing to transformer blocks
 - Distributed Layerwise Offloading reuses the layerwise block topology, but the
