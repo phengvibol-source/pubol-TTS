@@ -22,6 +22,7 @@ _ARCH_TO_MODEL_TYPE: dict[str, str] = {
     "GLMTTSForConditionalGeneration": "glm_tts",
     "IndexTTS2S2MelDecoder": "indextts2",
     "IndexTTS2TalkerForConditionalGeneration": "indextts2",
+    "LlamaOmni2Code2Wav": "omni2_speech2s_qwen2",
     "OmniVoiceModel": "omnivoice",
     "VoxCPM2TalkerForConditionalGeneration": "voxcpm2",
 }
@@ -219,10 +220,8 @@ class OmniEngineArgs(EngineArgs):
         return True
 
     def _patch_empty_hf_config(self, model_type: str) -> None:
-        """For models with empty config.json (e.g. CosyVoice3), create a
-        patched config in a temp directory with model_type set so that
-        transformers AutoConfig.from_pretrained can resolve the config class.
-        Sets self.hf_config_path to point to the patched directory."""
+        """Create a minimal usable HF config for nonstandard model repos."""
+        config_dict: dict[str, Any] = {}
         try:
             from transformers import PretrainedConfig
 
@@ -230,7 +229,10 @@ class OmniEngineArgs(EngineArgs):
             if config_dict.get("model_type"):
                 return  # config.json already has model_type, no patching needed
         except Exception:
-            return  # can't load config, let vLLM handle the error
+            if os.path.isdir(self.model):
+                config_dict = {}
+            else:
+                return  # can't resolve a remote model, let vLLM handle it
 
         # Create a temp dir with a patched config.json
         temp_dir = tempfile.mkdtemp(prefix="omni_hf_config_")

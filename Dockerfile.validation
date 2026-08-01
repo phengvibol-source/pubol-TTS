@@ -1,0 +1,36 @@
+FROM vllm0.21.0.torch2.11.0.py311.cu131.quant:latest
+
+ARG VLLM_WHEEL=vllm-0.26.0-cp38-abi3-manylinux_2_28_x86_64.whl
+ARG STEP_AUDIO2_WHEEL=step_audio2-1.0.0-py3-none-any.whl
+ARG SCIPY_WHEEL=scipy-1.17.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+
+COPY ${VLLM_WHEEL} /tmp/vllm-0.26.0-cp38-abi3-manylinux_2_28_x86_64.whl
+COPY ${STEP_AUDIO2_WHEEL} /tmp/step_audio2-1.0.0-py3-none-any.whl
+COPY ${SCIPY_WHEEL} /tmp/scipy-1.17.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+RUN python -m pip install --no-cache-dir --no-deps \
+        /tmp/scipy-1.17.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl \
+    && python -m pip install --no-cache-dir \
+        /tmp/vllm-0.26.0-cp38-abi3-manylinux_2_28_x86_64.whl \
+    && python -m pip install --no-cache-dir \
+        /tmp/step_audio2-1.0.0-py3-none-any.whl
+
+WORKDIR /workspace/vllm-omni
+ENV VLLM_OMNI_VERSION_OVERRIDE=0.26.0.dev0
+ENV VLLM_OMNI_TARGET_DEVICE=cuda
+COPY requirements ./requirements
+RUN python -m pip install --no-cache-dir -r requirements/cuda.txt
+COPY . .
+RUN python -m pip install --no-cache-dir --no-deps -e . \
+    && python -m pip install --no-cache-dir \
+        pytest==9.1.1 \
+        pytest-asyncio==1.4.0 \
+        pytest-mock==3.15.1 \
+    && python -m pip uninstall -y pygobject \
+    && python -m pip check \
+    && python -c "import flashcosyvoice.modules.flow, torch, vllm, vllm_omni; assert torch.version.cuda is not None; assert vllm.__version__ == '0.26.0'; print({'torch': torch.__version__, 'cuda': torch.version.cuda, 'vllm': vllm.__version__, 'vllm_omni': vllm_omni.__version__})"
+RUN rm \
+        /tmp/vllm-0.26.0-cp38-abi3-manylinux_2_28_x86_64.whl \
+        /tmp/step_audio2-1.0.0-py3-none-any.whl \
+        /tmp/scipy-1.17.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+
+ENV PYTHONPATH=/workspace/vllm-omni
