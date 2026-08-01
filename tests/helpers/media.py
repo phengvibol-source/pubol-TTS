@@ -25,6 +25,8 @@ from PIL import Image
 
 logger = logging.getLogger(__name__)
 
+_MIN_FREE_VRAM = 16 * 1024**3
+
 
 def _resolve_synthetic_media_cache_dir(cache_dir: Path | str | None) -> Path:
     if cache_dir is not None:
@@ -662,13 +664,15 @@ def _whisper_transcribe_in_current_process(
 
     if current_omni_platform.is_available():
         n = current_omni_platform.get_device_count()
-        if n > 0:
-            target = n - 1
-            # Load Whisper on GPU only when >=16 GiB free VRAM remains.
-            # Keeps 24 GiB L4 runners on CPU (avoiding OOMs) while
-            # picking up high-VRAM single-GPU (e.g. H100, MI325X) and multi-GPU hosts.
-            if current_omni_platform.get_free_memory(current_omni_platform.get_torch_device(target)) >= 16 * 1024**3:
-                device_index = target
+        # Check every visible device and use the one with the most free memory,
+        # but keep the CPU fallback when none has enough room for Whisper.
+        best_free_memory = _MIN_FREE_VRAM
+        for candidate_index in range(n):
+            candidate_device = current_omni_platform.get_torch_device(candidate_index)
+            free_memory = current_omni_platform.get_free_memory(candidate_device)
+            if free_memory >= best_free_memory:
+                device_index = candidate_index
+                best_free_memory = free_memory
 
     if device_index is not None:
         torch_device = current_omni_platform.get_torch_device(device_index)
