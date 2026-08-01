@@ -1612,14 +1612,6 @@ class Cosmos3VFMTransformer(nn.Module):
             raise TypeError(f"Unexpected Cosmos3 transformer kwargs: {sorted(kwargs)}")
         t, h, w = video_shape
         hp, wp, _, _ = self._pad_to_patch_size(h, w)
-        text_lengths = text_mask.sum(dim=1)
-        min_real_len = int(text_lengths.min().item())
-        max_real_len = int(text_lengths.max().item())
-        if min_real_len != max_real_len:
-            raise ValueError(
-                f"Cosmos3 requires identical real text lengths within a batch "
-                f"(got min={min_real_len}, max={max_real_len})."
-            )
         has_action = action_latents is not None
         has_sound = sound_latents is not None
         if control_latents is None:
@@ -1676,6 +1668,14 @@ class Cosmos3VFMTransformer(nn.Module):
 
         # Run UND pathway once and cache K/V (replicated across all ranks)
         if self.cached_kv is None:
+            text_lengths = text_mask.sum(dim=1)
+            min_real_len = int(text_lengths.min().item())
+            max_real_len = int(text_lengths.max().item())
+            if min_real_len != max_real_len:
+                raise ValueError(
+                    f"Cosmos3 requires identical real text lengths within a batch "
+                    f"(got min={min_real_len}, max={max_real_len})."
+                )
             freqs_und, freqs_gen = self._compute_rope_freqs(
                 text_mask,
                 t,
