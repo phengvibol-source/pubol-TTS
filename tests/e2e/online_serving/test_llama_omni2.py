@@ -11,7 +11,6 @@ import pytest
 import soundfile as sf
 
 from tests.helpers.mark import hardware_test
-from tests.helpers.media import generate_synthetic_audio
 from tests.helpers.runtime import OmniServerParams
 from tests.helpers.stage_config import get_deploy_config_path
 
@@ -41,12 +40,16 @@ def _messages(*, include_audio: bool) -> list[dict[str, object]]:
         }
     ]
     if include_audio:
-        audio = generate_synthetic_audio(1, 1, sample_rate=16000)
+        sample_rate = 16000
+        time = np.arange(sample_rate, dtype=np.float32) / sample_rate
+        waveform = 0.1 * np.sin(2.0 * np.pi * 440.0 * time)
+        buffer = io.BytesIO()
+        sf.write(buffer, waveform, sample_rate, format="WAV")
         content.insert(
             0,
             {
                 "type": "audio_url",
-                "audio_url": {"url": f"data:audio/wav;base64,{audio['base64']}"},
+                "audio_url": {"url": f"data:audio/wav;base64,{base64.b64encode(buffer.getvalue()).decode('ascii')}"},
             },
         )
     return [{"role": "user", "content": content}]

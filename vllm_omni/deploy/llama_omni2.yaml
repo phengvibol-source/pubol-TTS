@@ -21,7 +21,7 @@ stages:
   - stage_id: 1
     devices: "1"
     max_num_seqs: 1
-    gpu_memory_utilization: 0.65
+    gpu_memory_utilization: 0.4
     async_scheduling: false
     input_connectors:
       from_stage_0: connector_of_shared_memory

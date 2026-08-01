@@ -14,6 +14,7 @@ CHUNK_METADATA_KEYS: frozenset[str] = frozenset(
         "finished",
         "llm_output_text_utf8",
         "sequence_index",
+        "segment_end",
         "tts_is_last_chunk",
         "turn_end",
     }
