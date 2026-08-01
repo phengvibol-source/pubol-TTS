@@ -3,7 +3,6 @@
 
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
-from vllm.logger import init_logger
 
 from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionBackend,
@@ -11,8 +10,6 @@ from vllm_omni.diffusion.attention.backends.abstract import (
     AttentionMetadata,
 )
 from vllm_omni.diffusion.attention.backends.sdpa import _maybe_reshape_attn_mask
-
-logger = init_logger(__name__)
 
 
 class CuDNNAttentionBackend(AttentionBackend):
@@ -25,8 +22,8 @@ class CuDNNAttentionBackend(AttentionBackend):
     @staticmethod
     def get_supported_head_sizes() -> list[int]:
         # cuDNN 9.5+ FMHA on Blackwell supports any head_dim divisible by 8
-        # up to 256 for BF16/FP16. Empty list = "accept any"; the sdpa_kernel
-        # fallback chain handles shapes cuDNN can't take.
+        # up to 256 for BF16/FP16. Empty list = "accept any"; the cuDNN kernel
+        # selector validates the concrete runtime shape.
         return []
 
     @staticmethod
@@ -65,35 +62,13 @@ class CuDNNAttentionImpl(AttentionImpl):
 
         enable_gqa = query.shape[2] != key.shape[2]
         query, key, value = (x.permute(0, 2, 1, 3) for x in (query, key, value))
+
         # Pin cuDNN exclusively. A priority list like [CUDNN, FLASH, MATH] hits a
         # PyTorch SDPA dispatch quirk: when FLASH rejects a non-None attn_mask,
         # cuDNN gets runtime-disabled in the same call and the dispatcher falls
         # through to MATH even though cuDNN alone handles the mask fine
         # (~11 ms vs ~215 ms for MATH on sm_120 HV-1.5 shapes).
-        #
-        # Fall back to the default SDPA dispatcher if cuDNN rejects the shape,
-        # e.g. under torch.compile where Dynamo sees a symbolic head_dim and
-        # cuDNN's kernel selection fails (observed in LTX-2 audio attention).
-        # The unpinned dispatcher then picks EFFICIENT/MATH instead of raising.
-        try:
-            with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
-                output = torch.nn.functional.scaled_dot_product_attention(
-                    query,
-                    key,
-                    value,
-                    attn_mask=attention_mask,
-                    dropout_p=0.0,
-                    is_causal=self.causal,
-                    scale=self.softmax_scale,
-                    enable_gqa=enable_gqa,
-                )
-        except RuntimeError as e:
-            if "No available kernel" not in str(e):
-                raise
-            logger.warning_once(
-                "cuDNN SDPA rejected this shape; falling back to default SDPA dispatcher. "
-                "Set DIFFUSION_ATTENTION_BACKEND=TORCH_SDPA for the full dispatcher path on every call."
-            )
+        with sdpa_kernel([SDPBackend.CUDNN_ATTENTION]):
             output = torch.nn.functional.scaled_dot_product_attention(
                 query,
                 key,
