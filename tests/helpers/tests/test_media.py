@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import sys
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,8 +14,8 @@ from tests.helpers import media
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
 
-def _stub_transcribe(monkeypatch) -> dict:
-    """Capture the kwargs the helper hands to whisper, with no model and no device."""
+def _stub_transcribe(monkeypatch, platform=None) -> dict:
+    """Stub Whisper and the platform, and capture transcription arguments."""
     captured: dict = {}
 
     class FakeModel:
@@ -22,12 +23,19 @@ def _stub_transcribe(monkeypatch) -> dict:
             captured.update(kwargs)
             return {"text": "London"}
 
-    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=lambda size, device=None: FakeModel()))
-    # Keep the unit test off the accelerator probe so it stays hermetic.
+    def load_model(size, device=None):
+        captured["device"] = device
+        return FakeModel()
+
+    monkeypatch.setitem(sys.modules, "whisper", SimpleNamespace(load_model=load_model))
+    monkeypatch.setattr(media, "_serialize_whisper_model_download", lambda model_size: nullcontext())
+    if platform is None:
+        # Keep the unit test off the accelerator probe so it stays hermetic.
+        platform = SimpleNamespace(is_available=lambda: False)
     monkeypatch.setitem(
         sys.modules,
         "vllm_omni.platforms",
-        SimpleNamespace(current_omni_platform=SimpleNamespace(is_available=lambda: False)),
+        SimpleNamespace(current_omni_platform=platform),
     )
     return captured
 
@@ -48,6 +56,31 @@ def test_transcribe_defaults_to_auto_language(monkeypatch):
     media._whisper_transcribe_in_current_process("/tmp/does-not-matter.wav", "small")
 
     assert captured.get("language") is None
+
+
+@pytest.mark.parametrize(
+    ("device_count", "free_memory", "expected_device"),
+    [
+        (1, 16 * 1024**3, "cuda:0"),
+        (3, 16 * 1024**3, "cuda:2"),
+        (1, 16 * 1024**3 - 1, "cpu"),
+    ],
+)
+def test_transcribe_selects_device_by_available_memory(monkeypatch, device_count, free_memory, expected_device):
+    platform = SimpleNamespace(
+        is_available=lambda: True,
+        get_device_count=lambda: device_count,
+        get_torch_device=lambda index: f"cuda:{index}",
+        get_free_memory=lambda device: free_memory,
+        set_device=lambda device: None,
+        synchronize=lambda: None,
+        empty_cache=lambda: None,
+    )
+    captured = _stub_transcribe(monkeypatch, platform)
+
+    media._whisper_transcribe_in_current_process("/tmp/does-not-matter.wav")
+
+    assert captured["device"] == expected_device
 
 
 def test_bytes_entrypoint_forwards_language_to_subprocess(monkeypatch, tmp_path):
