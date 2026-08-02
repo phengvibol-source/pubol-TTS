@@ -9,6 +9,7 @@ from typing import Any, TypeAlias
 import cache_dit
 from cache_dit import BlockAdapter, DBCacheConfig
 from cache_dit.caching.cache_adapters.cache_adapter import CachedAdapter
+from torch import nn
 from vllm.logger import init_logger
 
 from vllm_omni.diffusion.cache.base import CacheBackend
@@ -168,6 +169,20 @@ def _maybe_get_cached_adapter_cls(pipeline: Any) -> type[CachedAdapter] | None:
     return None if adapter_config is None else adapter_config.cached_adapter_cls
 
 
+def _adapter_enable_error(
+    pipeline_name: str,
+    transformer: nn.Module,
+    adapter_config: CacheDiTAdapterConfig,
+    exc: Exception,
+) -> ValueError:
+    block_attributes = list(adapter_config.block_forward_patterns)
+    return ValueError(
+        "Failed to enable Cache-DiT for pipeline "
+        f"{pipeline_name} with transformer {type(transformer).__name__} "
+        f"and block attributes {block_attributes}: {exc}"
+    )
+
+
 class CacheDiTBackend(CacheBackend):
     """Manage Cache-DiT through the common diffusion cache lifecycle."""
 
@@ -195,24 +210,31 @@ class CacheDiTBackend(CacheBackend):
                 "_cache_dit_adapter_config",
                 None,
             )
-            try:
+            adapter_cls = _maybe_get_cached_adapter_cls(pipeline)
+            if adapter_config is None:
                 block_adapter = _maybe_build_block_adapter(pipeline)
-                adapter_cls = _maybe_get_cached_adapter_cls(pipeline)
                 self._refresh_func = enable_cache_for_dit(
                     pipeline,
                     self.config,
                     block_adapter,
                     adapter_cls,
                 )
-            except Exception as exc:
-                if adapter_config is None:
-                    raise
-                block_attributes = list(adapter_config.block_forward_patterns)
-                raise ValueError(
-                    "Failed to enable Cache-DiT for pipeline "
-                    f"{pipeline_name} with transformer {type(transformer).__name__} "
-                    f"and block attributes {block_attributes}: {exc}"
-                ) from exc
+            else:
+                try:
+                    block_adapter = _maybe_build_block_adapter(pipeline)
+                except (AttributeError, ValueError) as exc:
+                    raise _adapter_enable_error(pipeline_name, transformer, adapter_config, exc) from exc
+
+                try:
+                    self._refresh_func = enable_cache_for_dit(
+                        pipeline,
+                        self.config,
+                        block_adapter,
+                        adapter_cls,
+                    )
+                # Cache-DiT 1.3 reports forward-pattern validation failures as assertions.
+                except (AssertionError, AttributeError, ValueError) as exc:
+                    raise _adapter_enable_error(pipeline_name, transformer, adapter_config, exc) from exc
 
         self.enabled = True
         logger.info("Cache-dit enabled successfully on %s", pipeline_name)

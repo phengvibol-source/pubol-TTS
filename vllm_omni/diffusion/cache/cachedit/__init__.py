@@ -3,8 +3,6 @@
 
 """Public API for the Cache-DiT diffusion cache backend."""
 
-from cache_dit import ForwardPattern
-
 from vllm_omni.diffusion.cache.cachedit.backend import (
     CUSTOM_DIT_ENABLERS,
     CacheDiTBackend,
@@ -31,7 +29,6 @@ __all__ = [
     "CacheDiTAdapterConfig",
     "CacheDiTBackend",
     "CacheDiTConfig",
-    "ForwardPattern",
     "SensenovaCachedAdapter",
     "cache_summary",
     "enable_cache_for_dit",
