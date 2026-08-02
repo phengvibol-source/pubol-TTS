@@ -188,7 +188,11 @@ class SanaImageToVideoPipeline(SanaVideoPipeline, SupportImageInput):
         height = sampling.height or default_height
         width = sampling.width or default_width
         frames = sampling.num_frames or 81
-        num_steps = sampling.num_inference_steps if sampling.num_inference_steps is not None else 50
+        num_steps = (
+            sampling.num_inference_steps
+            if sampling.num_inference_steps is not None
+            else self.default_num_inference_steps
+        )
         guidance_scale = sampling.guidance_scale if sampling.guidance_scale_provided else 6.0
         generator = sampling.generator
         if generator is None and sampling.seed is not None:

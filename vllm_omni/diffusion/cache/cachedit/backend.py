@@ -189,14 +189,30 @@ class CacheDiTBackend(CacheBackend):
             logger.info("Using custom cache-dit enabler for model: %s", pipeline_name)
             self._refresh_func = custom_enabler(pipeline, self.config)
         else:
-            block_adapter = _maybe_build_block_adapter(pipeline)
-            adapter_cls = _maybe_get_cached_adapter_cls(pipeline)
-            self._refresh_func = enable_cache_for_dit(
-                pipeline,
-                self.config,
-                block_adapter,
-                adapter_cls,
+            transformer = _default_get_pipeline_transformer(pipeline)
+            adapter_config: CacheDiTAdapterConfig | None = getattr(
+                transformer,
+                "_cache_dit_adapter_config",
+                None,
             )
+            try:
+                block_adapter = _maybe_build_block_adapter(pipeline)
+                adapter_cls = _maybe_get_cached_adapter_cls(pipeline)
+                self._refresh_func = enable_cache_for_dit(
+                    pipeline,
+                    self.config,
+                    block_adapter,
+                    adapter_cls,
+                )
+            except Exception as exc:
+                if adapter_config is None:
+                    raise
+                block_attributes = list(adapter_config.block_forward_patterns)
+                raise ValueError(
+                    "Failed to enable Cache-DiT for pipeline "
+                    f"{pipeline_name} with transformer {type(transformer).__name__} "
+                    f"and block attributes {block_attributes}: {exc}"
+                ) from exc
 
         self.enabled = True
         logger.info("Cache-dit enabled successfully on %s", pipeline_name)
