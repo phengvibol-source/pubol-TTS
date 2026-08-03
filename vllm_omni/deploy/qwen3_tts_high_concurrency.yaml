@@ -43,7 +43,7 @@ connectors:
       #   Base ref-context first/steady chunks: 73 / 169 frames
       #   decoder internal non-streaming chunks: 325 frames
       decode_cudagraph_capture_sizes: [25, 73, 97, 169, 325]
-      # Keep B>1 captures opt-in; c64 e2e validation did not show a stable win.
+      # Keep B>1 graph capture opt-in; H20 c64 e2e validation regressed with it.
       decode_cudagraph_batch_sizes: [1]
       decode_compile_shapes: []
       decode_batch_max_size: 1
