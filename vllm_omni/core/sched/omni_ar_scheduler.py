@@ -778,6 +778,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
         Discards the last sampled output token from the prior input chunk at stage 0.
         """
         req_id = session.request_id
+        self._update_streaming_session_budget(session, update)
         self._new_prompt_len_snapshot[req_id] = len(update.prompt_token_ids)
         outstanding_async_tokens = getattr(session, "num_output_placeholders", 0)
         if outstanding_async_tokens > 0:
