@@ -13,6 +13,7 @@ import wave
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Literal
 
 import aiohttp
@@ -37,6 +38,10 @@ from vllm.tokenizers import TokenizerLike
 
 from vllm_omni.benchmarks.audio_continuity import compute_continuity_stats
 from vllm_omni.benchmarks.data_modules.daily_omni_dataset import DailyOmniDataset, DailyOmniSampleRequest
+from vllm_omni.benchmarks.data_modules.omniinteract_dataset import (
+    OmniInteractDataset,
+    OmniInteractSampleRequest,
+)
 from vllm_omni.benchmarks.data_modules.random_multi_modal_dataset import OmniRandomMultiModalDataset
 from vllm_omni.benchmarks.data_modules.seed_tts_dataset import (
     SEED_TTS_DEFAULT_OMNI_SYSTEM_PROMPT,
@@ -56,6 +61,7 @@ _AUDIO_CONTINUITY_THRESHOLD_ENV = "VLLM_OMNI_BENCH_AUDIO_CONTINUITY_THRESHOLD_S"
 RETURN_STAGE_METRICS_FIELD = "return_stage_metrics"
 _IMAGE_STAGE_METRICS_BACKENDS = frozenset({"openai-image-edits-omni"})
 _PRINT_STAGE = False
+_BENCH_NO_STREAM = False
 
 
 def maybe_enable_stage_metrics(extra_body: dict[str, Any] | None, *, enabled: bool) -> dict[str, Any] | None:
@@ -137,6 +143,7 @@ def _pcm_s16le_to_seed_tts_wer_bytes(
 get_samples_old = datasets.get_samples
 
 _DEFAULT_DAILY_OMNI_REPO = "liarliar/Daily-Omni"
+_DEFAULT_OMNIINTERACT_REPO = "lucky-lance/OmniInteract"
 
 
 def _seed_tts_capture_pcm_for_wer() -> bool:
@@ -204,27 +211,57 @@ def _attach_seed_tts_to_request_func_input(sample: SampleRequest, rfi: RequestFu
     rfi.extra_body = base
 
 
-def _daily_omni_repo_from_args(args) -> str | None:
-    """Resolve HuggingFace repo id for Daily-Omni from CLI args.
+def _attach_omniinteract_to_request_func_input(sample: SampleRequest, rfi: RequestFuncInput) -> None:
+    """Attach OmniInteract duplex session media and pacing options."""
+    if not isinstance(sample, OmniInteractSampleRequest):
+        return
+    setattr(rfi, "omniinteract_session_key", sample.omniinteract_session_key)
+    setattr(rfi, "omniinteract_video_path", sample.omniinteract_video_path)
+    setattr(rfi, "omniinteract_slots", sample.omniinteract_slots)
+    setattr(rfi, "omniinteract_realtime_chunk_ms", sample.omniinteract_realtime_chunk_ms)
+    setattr(rfi, "omniinteract_realtime_video_fps", sample.omniinteract_realtime_video_fps)
+    setattr(rfi, "omniinteract_realtime_ref_audio", sample.omniinteract_realtime_ref_audio)
+    setattr(rfi, "omniinteract_realtime_pace", sample.omniinteract_realtime_pace)
+    setattr(rfi, "omniinteract_realtime_timeout_s", sample.omniinteract_realtime_timeout_s)
 
-    vLLM allows ``--dataset-path`` to be a local path while the real HF id is
-    passed via ``--hf-name``. Upstream ``get_samples`` for ``hf`` only matches
-    a fixed elif-chain and never discovers Omni's loader, so we must detect
-    Daily-Omni here using either field.
-    """
-    dp = getattr(args, "dataset_path", None)
-    hn = getattr(args, "hf_name", None)
-    if dp in DailyOmniDataset.SUPPORTED_DATASET_PATHS:
-        return dp
-    if hn in DailyOmniDataset.SUPPORTED_DATASET_PATHS:
-        return hn
+
+def _hf_repo_from_args(args, supported_paths: set[str]) -> str | None:
+    for value in (getattr(args, "dataset_path", None), getattr(args, "hf_name", None)):
+        if value in supported_paths:
+            return value
     return None
 
 
+def _is_local_omniinteract_root(path: str | None) -> bool:
+    if not path:
+        return False
+    p = Path(path).expanduser()
+    return p.is_dir() and (
+        (p / "1q1a").is_dir()
+        or (p / "data" / "1q1a").is_dir()
+        or (p / "data.tar.gz").is_file()
+        or (p / "data.tar").is_file()
+    )
+
+
 def get_samples(args, tokenizer):
+    global _BENCH_NO_STREAM
+    _BENCH_NO_STREAM = bool(getattr(args, "no_stream", False))
+
     # Daily-Omni: explicit dataset name, or hf + matching path/hf-name
     is_daily_omni = args.dataset_name == "daily-omni" or (
-        args.dataset_name == "hf" and _daily_omni_repo_from_args(args) is not None
+        args.dataset_name == "hf" and _hf_repo_from_args(args, DailyOmniDataset.SUPPORTED_DATASET_PATHS) is not None
+    )
+    is_omniinteract = (
+        args.dataset_name == "omniinteract"
+        or getattr(args, "omniinteract_root", None) is not None
+        or (
+            args.dataset_name == "hf"
+            and (
+                _is_local_omniinteract_root(getattr(args, "dataset_path", None))
+                or _hf_repo_from_args(args, OmniInteractDataset.SUPPORTED_DATASET_PATHS) is not None
+            )
+        )
     )
     is_seed_tts = args.dataset_name in (
         "seed-tts",
@@ -235,8 +272,8 @@ def get_samples(args, tokenizer):
     )
 
     # Check if we need to handle omni-related backends/datasets
-    is_omni_backend = args.backend in ["openai-chat-omni", "openai-audio-speech", "daily-omni"]
-    is_omni_dataset = is_daily_omni or is_seed_tts or args.dataset_name == "random-mm"
+    is_omni_backend = args.backend in ["openai-chat-omni", "openai-audio-speech", "daily-omni", "minicpmo-realtime"]
+    is_omni_dataset = is_daily_omni or is_omniinteract or is_seed_tts or args.dataset_name == "random-mm"
 
     if not is_omni_backend and not is_omni_dataset:
         # Not an omni-related request, delegate to original implementation
@@ -286,7 +323,7 @@ def get_samples(args, tokenizer):
                 disable_shuffle=getattr(args, "disable_shuffle", False),
             )
         else:
-            repo_id = _daily_omni_repo_from_args(args)
+            repo_id = _hf_repo_from_args(args, DailyOmniDataset.SUPPORTED_DATASET_PATHS)
             if args.dataset_name == "daily-omni":
                 if repo_id is None:
                     repo_id = _DEFAULT_DAILY_OMNI_REPO
@@ -377,7 +414,65 @@ def get_samples(args, tokenizer):
             no_oversample=args.no_oversample,
         )
 
-    # Handle random-mm dataset (Omni's synthetic multimodal dataset)
+    if is_omniinteract:
+        if args.backend != "minicpmo-realtime":
+            raise ValueError(
+                "OmniInteract full-duplex evaluation requires --backend minicpmo-realtime "
+                f"(got backend={args.backend!r})."
+            )
+
+        dataset_path = getattr(args, "dataset_path", None) or getattr(args, "hf_name", None)
+        omniinteract_root = getattr(args, "omniinteract_root", None)
+        if args.dataset_name == "omniinteract" and not dataset_path and not omniinteract_root:
+            dataset_path = _DEFAULT_OMNIINTERACT_REPO
+        if not dataset_path and not omniinteract_root:
+            raise ValueError(
+                "OmniInteract requires --dataset-path (HF repo id or local directory) "
+                f"or --omniinteract-root (local directory). Default HF repo: {_DEFAULT_OMNIINTERACT_REPO}."
+            )
+
+        subsets_arg = str(getattr(args, "omniinteract_subsets", "1q1a,1q1a_math,1qna"))
+        subsets = [x.strip() for x in subsets_arg.split(",") if x.strip()]
+        if not subsets:
+            subsets = ["1q1a", "1q1a_math", "1qna"]
+
+        logger.info(
+            "Loading OmniInteract duplex sessions: dataset_path=%s, omniinteract_root=%s, subsets=%s",
+            dataset_path,
+            omniinteract_root,
+            subsets,
+        )
+
+        dataset = OmniInteractDataset(
+            dataset_path=dataset_path,
+            data_root=omniinteract_root,
+            random_seed=args.seed,
+            subsets=subsets,
+            disable_shuffle=getattr(args, "disable_shuffle", False),
+        )
+        out_len = getattr(args, "output_len", None)
+        if out_len is None:
+            out_len = getattr(args, "hf_output_len", None)
+        if out_len is None:
+            out_len = OmniInteractDataset.DEFAULT_OUTPUT_LEN
+        samples = dataset.sample(
+            tokenizer=tokenizer,
+            num_requests=args.num_prompts,
+            output_len=out_len,
+            request_id_prefix=args.request_id_prefix,
+            no_oversample=args.no_oversample,
+        )
+        for sample in samples:
+            if not isinstance(sample, OmniInteractSampleRequest):
+                continue
+            sample.omniinteract_realtime_chunk_ms = int(getattr(args, "omniinteract_realtime_chunk_ms", 200) or 200)
+            sample.omniinteract_realtime_video_fps = float(getattr(args, "omniinteract_realtime_video_fps", 1.0) or 1.0)
+            sample.omniinteract_realtime_ref_audio = getattr(args, "omniinteract_realtime_ref_audio", None)
+            sample.omniinteract_realtime_pace = not getattr(args, "omniinteract_realtime_no_pace", False)
+            sample.omniinteract_realtime_timeout_s = float(
+                getattr(args, "omniinteract_realtime_timeout_s", 120.0) or 120.0
+            )
+        return samples
     if args.dataset_name == "random-mm":
         dataset = OmniRandomMultiModalDataset(random_seed=args.seed, dataset_path=args.dataset_path)
         input_requests = dataset.sample(
@@ -434,6 +529,8 @@ class MixRequestFuncOutput(RequestFuncOutput):
     stage_metrics: dict[str, dict] | None = None
     stage_id: int | None = None
     final_output_type: str | None = None
+    omniinteract_session_turn_metrics: list[Any] | None = None
+    omniinteract_turn_outputs: list[dict[str, Any]] | None = None
 
 
 _IMAGE_EDITS_EXTRA_BODY_FORM_FIELDS = (
@@ -646,6 +743,31 @@ def _image_metrics_from_stage_metrics(metrics: dict[str, Any] | None) -> tuple[i
     return image_count, image_generation_ms, image_pixels, denoise_step_latency_ms
 
 
+def _decode_audio_bytes_for_benchmark(audio_bytes: bytes, response_format: str) -> tuple[float, int]:
+    if not audio_bytes:
+        return 0.0, 0
+    try:
+        if response_format == "wav":
+            with wave.open(io.BytesIO(audio_bytes), "rb") as wav_reader:
+                frames = wav_reader.getnframes()
+                frame_rate = wav_reader.getframerate()
+                return (frames / frame_rate if frame_rate > 0 else 0.0), int(frames)
+
+        from vllm.multimodal.audio import get_audio_duration
+        from vllm.multimodal.media.audio import load_audio
+
+        waveform, sr = load_audio(
+            io.BytesIO(audio_bytes),
+            sr=None,
+            mono=False,
+        )
+        duration_sec = get_audio_duration(y=waveform, sr=sr)
+        return duration_sec, int(duration_sec * sr)
+    except Exception as ex:
+        logger.warning("Failed to decode accumulated audio bytes: %s", ex)
+        return 0.0, 0
+
+
 def _image_generation_ms_from_content(content: Any) -> float:
     if not isinstance(content, list):
         return 0.0
@@ -682,6 +804,7 @@ async def async_request_openai_chat_omni_completions(
         content = _get_chat_content(request_func_input, mm_position=effective_mm_position)
         messages_payload = [{"role": "user", "content": content}]
 
+    stream = not bool(getattr(request_func_input, "no_stream", False))
     payload = {
         "model": request_func_input.model_name if request_func_input.model_name else request_func_input.model,
         "messages": messages_payload,
@@ -700,7 +823,16 @@ async def async_request_openai_chat_omni_completions(
             "continuous_usage_stats": True,
         },
     }
+    if stream:
+        payload["stream_options"] = {
+            "include_usage": True,
+        }
     _update_payload_common(payload, request_func_input)
+    payload["stream"] = stream
+    if stream:
+        payload.setdefault("stream_options", {"include_usage": True})
+    else:
+        payload.pop("stream_options", None)
     # Seed-TTS via chat: voice-clone fields live on the body; ensure audio is streamed.
     if getattr(request_func_input, "seed_tts_row", False):
         if payload.get("modalities") is None:
@@ -762,6 +894,62 @@ async def async_request_openai_chat_omni_completions(
         try:
             async with session.post(url=api_url, json=payload, headers=headers) as response:
                 if response.status == 200:
+                    if not stream:
+                        timestamp = time.perf_counter()
+                        data = await response.json()
+                        text_parts: list[str] = []
+                        nonstream_audio_bytes = bytearray()
+
+                        for choice in data.get("choices") or []:
+                            message = choice.get("message") or {}
+                            content = message.get("content")
+                            if isinstance(content, str) and content:
+                                text_parts.append(content)
+                            audio = message.get("audio")
+                            if isinstance(audio, dict) and audio.get("data"):
+                                try:
+                                    nonstream_audio_bytes.extend(base64.b64decode(audio["data"]))
+                                except Exception as ex:
+                                    logger.warning("Failed to decode non-stream audio payload: %s", ex)
+
+                        output.latency = timestamp - st
+                        output.generated_text = "\n".join(text_parts)
+                        if text_parts:
+                            output.ttft = output.latency
+                            output.text_latency = output.latency
+                        if nonstream_audio_bytes:
+                            output.audio_ttfp = output.latency
+                            audio_generate_time = output.latency
+                            audio_duration_sec, audio_frames = _decode_audio_bytes_for_benchmark(
+                                bytes(nonstream_audio_bytes),
+                                response_format,
+                            )
+                            output.audio_duration = audio_duration_sec
+                            output.audio_frames = audio_frames
+                            output.audio_rtf = (
+                                audio_generate_time / audio_duration_sec if audio_duration_sec > 0 else 0.0
+                            )
+
+                        _update_output_stage_metrics_from_payload(output, data)
+                        (
+                            metrics_image_count,
+                            metrics_image_ms,
+                            metrics_image_pixels,
+                            metrics_denoise_step_ms,
+                        ) = _image_metrics_from_stage_metrics(data.get("metrics"))
+                        output.image_count = max(output.image_count, metrics_image_count)
+                        output.image_generation_time_ms = max(output.image_generation_time_ms, metrics_image_ms)
+                        output.image_pixels = max(output.image_pixels, metrics_image_pixels)
+                        output.denoise_step_latency_ms = max(output.denoise_step_latency_ms, metrics_denoise_step_ms)
+
+                        if usage := data.get("usage"):
+                            if (pt := usage.get("prompt_tokens")) is not None:
+                                output.prompt_len = pt
+                            if output.output_tokens == 0 and (ct := usage.get("completion_tokens")) is not None:
+                                output.output_tokens = ct
+                        output.success = True
+                        break
+
                     handler = StreamedResponseHandler()
                     async for chunk_bytes in response.content.iter_any():
                         # NOTE: Do NOT strip() here; TCP may fragment the SSE messages,
@@ -1249,6 +1437,112 @@ async def async_request_openai_audio_speech(
     return output
 
 
+def _flatten_omniinteract_realtime_for_eval(
+    input_requests: list[SampleRequest],
+    outputs: list[MixRequestFuncOutput],
+) -> tuple[list[SampleRequest], list[MixRequestFuncOutput]]:
+    flat_requests: list[SampleRequest] = []
+    flat_outputs: list[MixRequestFuncOutput] = []
+    for request, output in zip(input_requests, outputs, strict=True):
+        turn_outputs = getattr(output, "omniinteract_turn_outputs", None)
+        if not isinstance(request, OmniInteractSampleRequest) or not turn_outputs:
+            flat_requests.append(request)
+            flat_outputs.append(output)
+            continue
+        for turn_output in turn_outputs:
+            turn_index = turn_output.get("turn_index", 0)
+            flat_requests.append(
+                OmniInteractSampleRequest(
+                    prompt=str(turn_output.get("question_text") or request.prompt),
+                    prompt_len=0,
+                    expected_output_len=0,
+                    request_id=f"{request.request_id}:{turn_index}",
+                    omniinteract_gold_answer=str(turn_output.get("gold_answer") or ""),
+                    omniinteract_subset=str(turn_output.get("subset") or request.omniinteract_subset),
+                    omniinteract_question_type=str(turn_output.get("question_type") or ""),
+                    omniinteract_video=str(turn_output.get("video") or request.omniinteract_video),
+                    omniinteract_question_time=str(turn_output.get("question_time") or ""),
+                    omniinteract_answer_time=str(turn_output.get("answer_time") or ""),
+                    omniinteract_is_interrupted=turn_output.get("is_interrupted"),
+                    omniinteract_scene_type=str(turn_output.get("scene_type") or request.omniinteract_scene_type),
+                    omniinteract_nested_group_id=turn_output.get("nested_group_id"),
+                    omniinteract_nested_role=str(turn_output.get("nested_role") or ""),
+                    omniinteract_profile="realtime",
+                    omniinteract_official_compatible=False,
+                )
+            )
+            turn_result = MixRequestFuncOutput()
+            turn_result.success = bool(turn_output.get("success"))
+            turn_result.generated_text = str(turn_output.get("generated_text") or "")
+            turn_result.error = str(turn_output.get("error") or "")
+            flat_outputs.append(turn_result)
+    return flat_requests, flat_outputs
+
+
+async def async_request_minicpmo_realtime(
+    request_func_input: RequestFuncInput,
+    session: aiohttp.ClientSession,
+    pbar: tqdm | None = None,
+) -> MixRequestFuncOutput:
+    from vllm_omni.benchmarks.data_modules.omniinteract_realtime import (
+        run_omniinteract_realtime_session,
+    )
+
+    output = MixRequestFuncOutput()
+    output.prompt_len = request_func_input.prompt_len
+    output.start_time = time.perf_counter()
+    slots = getattr(request_func_input, "omniinteract_slots", None) or []
+    video_path = getattr(request_func_input, "omniinteract_video_path", None)
+    session_key = getattr(request_func_input, "omniinteract_session_key", None) or request_func_input.request_id
+    if not video_path:
+        output.success = False
+        output.error = "OmniInteract realtime request is missing session video path."
+        if pbar:
+            pbar.update(1)
+        return output
+
+    chunk_ms = int(getattr(request_func_input, "omniinteract_realtime_chunk_ms", 200) or 200)
+    video_fps = float(getattr(request_func_input, "omniinteract_realtime_video_fps", 1.0) or 1.0)
+    ref_audio = getattr(request_func_input, "omniinteract_realtime_ref_audio", None)
+    realtime_pacing = bool(getattr(request_func_input, "omniinteract_realtime_pace", True))
+    timeout_s = float(getattr(request_func_input, "omniinteract_realtime_timeout_s", 120.0) or 120.0)
+
+    try:
+        session_result = await run_omniinteract_realtime_session(
+            api_url=request_func_input.api_url,
+            model=request_func_input.model_name or request_func_input.model,
+            video_path=Path(video_path),
+            slots=slots,
+            session_key=str(session_key),
+            ref_audio=ref_audio,
+            chunk_ms=chunk_ms,
+            video_fps=video_fps,
+            realtime_pacing=realtime_pacing,
+            timeout_s=timeout_s,
+        )
+    except Exception:
+        output.success = False
+        output.error = traceback.format_exc()
+        if pbar:
+            pbar.update(1)
+        return output
+
+    output.success = session_result.success
+    output.error = session_result.error
+    output.latency = session_result.latency_s
+    output.ttft = session_result.ttft_s
+    output.text_latency = session_result.ttft_s
+    output.audio_rtf = session_result.audio_rtf
+    output.generated_text = (
+        session_result.turn_outputs[-1].get("generated_text", "") if session_result.turn_outputs else ""
+    )
+    output.omniinteract_session_turn_metrics = session_result.turn_metrics
+    output.omniinteract_turn_outputs = session_result.turn_outputs
+    if pbar:
+        pbar.update(1)
+    return output
+
+
 ASYNC_REQUEST_FUNCS["openai-chat-omni"] = async_request_openai_chat_omni_completions
 if "openai-chat-omni" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("openai-chat-omni")
@@ -1264,6 +1558,8 @@ if "openai-image-edits-omni" not in OPENAI_COMPATIBLE_BACKENDS:
 # Daily-Omni backend for audio-visual reasoning benchmark
 # Reuses openai-chat-omni completions for video+text understanding
 ASYNC_REQUEST_FUNCS["daily-omni"] = async_request_openai_chat_omni_completions
+
+ASYNC_REQUEST_FUNCS["minicpmo-realtime"] = async_request_minicpmo_realtime
 if "daily-omni" not in OPENAI_COMPATIBLE_BACKENDS:
     OPENAI_COMPATIBLE_BACKENDS.append("daily-omni")
 
@@ -1379,8 +1675,10 @@ async def benchmark(
         extra_body=test_extra_body,
         chat_messages=test_chat_messages,
     )
+    setattr(test_input, "no_stream", _BENCH_NO_STREAM)
     _attach_daily_omni_to_request_func_input(input_requests[0], test_input)
     _attach_seed_tts_to_request_func_input(input_requests[0], test_input)
+    _attach_omniinteract_to_request_func_input(input_requests[0], test_input)
 
     if ready_check_timeout_sec > 0:
         test_output = await wait_for_endpoint(
@@ -1444,8 +1742,10 @@ async def benchmark(
             extra_body=test_extra_body,
             chat_messages=test_chat_messages,
         )
+        setattr(profile_input, "no_stream", _BENCH_NO_STREAM)
         _attach_daily_omni_to_request_func_input(input_requests[0], profile_input)
         _attach_seed_tts_to_request_func_input(input_requests[0], profile_input)
+        _attach_omniinteract_to_request_func_input(input_requests[0], profile_input)
         profile_output = await request_func(request_func_input=profile_input, session=session)
         if profile_output.success:
             print("Profiler started")
@@ -1529,8 +1829,10 @@ async def benchmark(
             request_id=request_id,
             chat_messages=request.chat_messages,
         )
+        setattr(request_func_input, "no_stream", _BENCH_NO_STREAM)
         _attach_daily_omni_to_request_func_input(request, request_func_input)
         _attach_seed_tts_to_request_func_input(request, request_func_input)
+        _attach_omniinteract_to_request_func_input(request, request_func_input)
         tasks.append(
             asyncio.create_task(limited_request_func(request_func_input=request_func_input, session=session, pbar=pbar))
         )
@@ -1619,6 +1921,40 @@ async def benchmark(
         result.update(_daily_acc)
         print_daily_omni_accuracy_summary(_daily_acc)
 
+    from vllm_omni.benchmarks.data_modules.omniinteract_eval import (
+        compute_omniinteract_metrics,
+        print_omniinteract_summary,
+    )
+
+    _omniinteract_eval = os.environ.get("OMNIINTERACT_EVAL", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    if _omniinteract_eval:
+        _save_omniinteract_items = os.environ.get("OMNIINTERACT_SAVE_EVAL_ITEMS", "").lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        eval_requests, eval_outputs = _flatten_omniinteract_realtime_for_eval(input_requests, outputs)
+        _omniinteract_metrics = compute_omniinteract_metrics(
+            eval_requests,
+            eval_outputs,
+            include_per_item=_save_omniinteract_items,
+        )
+        if _omniinteract_metrics is not None:
+            result.update(_omniinteract_metrics)
+            print_omniinteract_summary(_omniinteract_metrics)
+
+    from vllm_omni.benchmarks.data_modules.omniinteract_realtime import summarize_turn_metrics
+
+    session_turn_metrics = []
+    for output in outputs:
+        session_turn_metrics.extend(getattr(output, "omniinteract_session_turn_metrics", None) or [])
+    if session_turn_metrics:
+        result.update(summarize_turn_metrics(session_turn_metrics))
+
     if _seed_tts_capture_pcm_for_wer():
         from vllm_omni.benchmarks.data_modules.seed_tts_eval import (
             compute_seed_tts_wer_metrics,
@@ -1702,6 +2038,7 @@ async def benchmark(
             extra_body=test_extra_body,
             chat_messages=test_chat_messages,
         )
+        setattr(profile_input, "no_stream", _BENCH_NO_STREAM)
         profile_output = await request_func(request_func_input=profile_input, session=session)
         if profile_output.success:
             print("Profiler stopped")
