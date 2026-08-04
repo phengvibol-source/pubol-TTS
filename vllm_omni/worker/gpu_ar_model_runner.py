@@ -454,9 +454,15 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         cached = self._downstream_payload_cache.get(req_id)
         if cached is not None:
             return cached
-        # Conservative default: keep payload if marker is missing.
         final_stage_id = self._request_final_stage_id(req_id)
-        needs_payload = final_stage_id is None or final_stage_id > 0
+        if final_stage_id is None:
+            # Conservative default while the marker is missing: keep the
+            # payload, but do NOT memoize - the marker arrives via
+            # `model_intermediate_buffer`, which may be unpopulated on the
+            # first call (memoizing here pinned the request to True forever,
+            # never refreshing once the marker landed).
+            return True
+        needs_payload = final_stage_id > 0
         self._downstream_payload_cache[req_id] = needs_payload
         return needs_payload
 
@@ -511,6 +517,20 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
             return any(str(item).lower() in ("1", "true", "yes", "on") for item in value)
         if isinstance(value, str):
             return value.lower() in ("1", "true", "yes", "on")
+        # Defensive hardening: markers ride `multimodal_outputs`, so tensors or
+        # arrays can appear. `bool()` on a multi-element tensor/ndarray raises
+        # ("Boolean value ... is ambiguous"); only a scalar has an unambiguous
+        # truth value. In-tree producers emit `["1"]` (voxcpm2) today.
+        if isinstance(value, torch.Tensor):
+            if value.numel() == 1:
+                return bool(value.item())
+            logger.warning("Ignoring non-scalar sparse-audio marker tensor of shape %s.", tuple(value.shape))
+            return False
+        if isinstance(value, np.ndarray):
+            if value.size == 1:
+                return bool(value.reshape(()).item())
+            logger.warning("Ignoring non-scalar sparse-audio marker array of shape %s.", value.shape)
+            return False
         return bool(value)
 
     def capture_model(self) -> int:
@@ -867,10 +887,36 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         *,
         rid: str,
         idx: int,
+        audio_sparse_output: bool = False,
+        sparse_mm_index: dict[str, int] | None = None,
     ) -> dict[str, object]:
+        # Sparse-audio producers emit per-request lists aligned to the sparse
+        # request order (`meta.req_id`), not the batch order; under sparse
+        # routing the request's sparse index selects its element.
+        list_idx = idx
+        if audio_sparse_output and sparse_mm_index is not None:
+            sparse_idx = sparse_mm_index.get(rid)
+            if sparse_idx is not None:
+                list_idx = sparse_idx
+
         def _unwrap_lists(v):
             if isinstance(v, list):
-                return v[idx] if idx < len(v) else v[0]
+                if list_idx < len(v):
+                    return v[list_idx]
+                if len(v) == 1:
+                    # Length-1 lists are batch-shared passthrough metadata
+                    # (e.g. `meta.sparse_audio: ["1"]`) that the prefix-cache
+                    # merge broadcasts to every request; unwrap the shared
+                    # element.
+                    return v[0]
+                # A multi-element list shorter than the request's batch index
+                # is per-request data that lost alignment; returning `v[0]`
+                # here would silently ship request 0's payload as request
+                # `rid`'s.
+                raise ValueError(
+                    f"Combined prefix-cache mm payload misaligned for request {rid}: "
+                    f"index {list_idx} out of range for per-request list of length {len(v)}."
+                )
             if isinstance(v, dict):
                 return {k: _unwrap_lists(sv) for k, sv in v.items()}
             return v
@@ -899,6 +945,8 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
                 combined_multimodal_outputs,
                 rid=rid,
                 idx=idx,
+                audio_sparse_output=audio_sparse_output,
+                sparse_mm_index=sparse_mm_index,
             )
 
         mm_payload: dict[str, object] = {}
@@ -913,11 +961,14 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
                 if sparse_idx is None:
                     continue
                 if sparse_idx >= len(mm_val):
-                    logger.warning(
-                        "Sparse multimodal payload mismatch for request %s: index %d >= %d.",
+                    # Misalignment means the sparse-marker protocol broke; the
+                    # request's output for this key is dropped, so be loud.
+                    logger.error(
+                        "Sparse multimodal payload mismatch for request %s: index %d >= %d; dropping key %s.",
                         rid,
                         sparse_idx,
                         len(mm_val),
+                        mm_key,
                     )
                     continue
                 sparse_val = mm_val[sparse_idx]
@@ -981,6 +1032,45 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         payload.update(mm_payload)
         return payload
 
+    def _merge_model_kv_transfer_metadata(
+        self,
+        finished_reqs: dict[str, dict[str, Any]],
+    ) -> dict[str, dict[str, Any]]:
+        """Merge model-provided KV-transfer metadata into a COPY of the
+        scheduler's finished-request data.
+
+        `scheduler_output` (and its per-request dicts) can be shared with the
+        engine-core process, so it must not be mutated here — the ngram block
+        in `execute_model` `replace()`-copies for exactly the same reason. The
+        merged mapping is only consumed by
+        `kv_transfer_manager.handle_finished_requests_kv_transfer`.
+        """
+        merged: dict[str, dict[str, Any]] = {}
+        for req_id, data in finished_reqs.items():
+            try:
+                # NOTE: seq_len is the same as num_computed_tokens_cpu in current
+                # async scheduling, since both exclude async placeholders. We use
+                # seq_len since we control it, just in case upstream async scheduler
+                # semantics change in the future.
+                model_meta = self.model.get_kv_transfer_metadata(
+                    req_id,
+                    num_computed_tokens=data.get("seq_len"),
+                )
+            except Exception:
+                # A swallowed failure here used to ship the KV transfer WITHOUT
+                # the model's custom metadata and surface much later as a
+                # corrupt/incomplete transfer on the consumer stage. Fail at
+                # the point of the defect instead.
+                logger.exception("Failed to get custom KV-transfer metadata from model for %s", req_id)
+                raise
+            if model_meta:
+                data = {
+                    **data,
+                    "custom_metadata": {**(data.get("custom_metadata") or {}), **model_meta},
+                }
+            merged[req_id] = data
+        return merged
+
     @torch.inference_mode()
     def execute_model(
         self,
@@ -1011,24 +1101,7 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         # [Omni] Handle KV transfer BEFORE updating states (which removes finished requests)
         finished_reqs = getattr(scheduler_output, "finished_requests_needing_kv_transfer", {})
         if finished_reqs and hasattr(self.model, "get_kv_transfer_metadata"):
-            for req_id, data in finished_reqs.items():
-                try:
-                    # NOTE: seq_len is the same as num_computed_tokens_cpu in current
-                    # async scheduling, since both exclude async placeholders. We use
-                    # seq_len since we control it, just in case upstream async scheduler
-                    # semantics change in the future.
-                    num_computed = data.get("seq_len")
-
-                    model_meta = self.model.get_kv_transfer_metadata(
-                        req_id,
-                        num_computed_tokens=num_computed,
-                    )
-                    if model_meta:
-                        existing = data.get("custom_metadata") or {}
-                        existing.update(model_meta)
-                        data["custom_metadata"] = existing
-                except Exception as e:
-                    logger.warning(f"Failed to get custom metadata from model for {req_id}: {e}")
+            finished_reqs = self._merge_model_kv_transfer_metadata(finished_reqs)
         self.kv_extracted_req_ids = self.kv_transfer_manager.handle_finished_requests_kv_transfer(
             finished_reqs=finished_reqs,
             kv_caches=self.kv_caches,
@@ -1461,6 +1534,16 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         logits: torch.Tensor | None,
         spec_decode_metadata: Any,
     ):
+        """Sample tokens, preferring the model's own sampler when declared.
+
+        Model-interface contract for `prefer_model_sampler` models: a custom
+        `model.sample(logits, sampling_metadata)` may return ``None`` to
+        DECLINE the step, and the runner then falls back to the default
+        sampler. Declarers rely on this deliberately for empty-logits or
+        inapplicable-stage steps (e.g. cosyvoice3, glm_tts), so the
+        fallthrough is load-bearing, not an error path; it is logged once per
+        model for visibility.
+        """
         sampling_metadata = self.input_batch.sampling_metadata
         if spec_decode_metadata is None:
             model_sample = getattr(self.model, "sample", None)
@@ -1488,6 +1571,14 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
                 sampler_output = model_sample(logits, prepared_sampling_metadata)
                 if sampler_output is not None:
                     return sampler_output
+                # Contract: None => fall back to the default sampler (see
+                # docstring). If a custom sampler returns None by accident,
+                # its tokens silently come from the default sampler - the
+                # one-time log is the visibility hook for that case.
+                logger.warning_once(
+                    "prefer_model_sampler model %s returned None from sample(); falling back to the default sampler.",
+                    type(self.model).__name__,
+                )
             return self.sampler(
                 logits=logits,
                 sampling_metadata=sampling_metadata,
@@ -1942,7 +2033,12 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         if grammar_output is not None:
             apply_grammar_bitmask(scheduler_output, grammar_output, self.input_batch, logits)
 
-        # Correct padding values of prompt_token_ids to match the logits vocabulary size
+        # Correct padding values of prompt_token_ids to match the logits vocabulary size.
+        # `max=logits_vocab` (NOT `logits_vocab - 1`) is deliberate: upstream penalty
+        # computation allocates `vocab_size + 1` bins and drops the last column, so
+        # `vocab_size` is the designed padding value that never affects penalties
+        # (vllm/model_executor/layers/utils.py::get_token_bin_counts_and_mask). Clamping
+        # one lower would count padding as real occurrences of the last vocab token.
         if logits is not None and not self.input_batch.sampling_metadata.no_penalties:
             smd = self.input_batch.sampling_metadata
             if smd.prompt_token_ids is not None:
