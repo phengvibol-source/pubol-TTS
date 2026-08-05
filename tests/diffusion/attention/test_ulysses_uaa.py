@@ -491,7 +491,17 @@ def test_ulysses_uaa_matches_baseline(
                 pass
 
 
-def test_ulysses_uaa_hybrid_ring_matches_baseline() -> None:
+@pytest.mark.parametrize(
+    "num_heads,num_kv_heads,joint_len",
+    [
+        (3, None, None),  # MHA baseline (head_cnt not divisible by ulysses_degree=2)
+        (28, 7, None),  # GQA: exercises Ring pytorch_attn_forward KV expansion (Q!=K heads)
+        (28, 7, 5),  # GQA + MMDiT joint stream: joint K/V ride the padded Ulysses layout and Ring SDPA
+    ],
+)
+def test_ulysses_uaa_hybrid_ring_matches_baseline(
+    num_heads: int, num_kv_heads: int | None, joint_len: int | None
+) -> None:
     sp_world_size = 4
     ulysses_degree = 2
     ring_degree = 2
@@ -502,7 +512,8 @@ def test_ulysses_uaa_hybrid_ring_matches_baseline() -> None:
     batch_size = 2
     head_size = 8
     seq_len = 10
-    num_heads = 3  # head_cnt not divisible by ulysses_degree=2 -> triggers head padding
+    kv_heads = num_kv_heads if num_kv_heads is not None else num_heads
+    has_joint = joint_len is not None
 
     # Ensure ring ranks see equal post-Ulysses seq_len:
     # rank0/1 -> 3+2=5, rank2/3 -> 3+2=5
@@ -523,14 +534,33 @@ def test_ulysses_uaa_hybrid_ring_matches_baseline() -> None:
     try:
         torch.manual_seed(0)
         q = torch.randn(batch_size, seq_len, num_heads, head_size, dtype=torch.float32)
-        k = torch.randn(batch_size, seq_len, num_heads, head_size, dtype=torch.float32)
-        v = torch.randn(batch_size, seq_len, num_heads, head_size, dtype=torch.float32)
-        np.savez(input_file, q=q.numpy(), k=k.numpy(), v=v.numpy())
+        k = torch.randn(batch_size, seq_len, kv_heads, head_size, dtype=torch.float32)
+        v = torch.randn(batch_size, seq_len, kv_heads, head_size, dtype=torch.float32)
+        payload = {"q": q.numpy(), "k": k.numpy(), "v": v.numpy()}
+        if has_joint:
+            payload["joint_q"] = torch.randn(batch_size, joint_len, num_heads, head_size, dtype=torch.float32).numpy()
+            payload["joint_k"] = torch.randn(batch_size, joint_len, kv_heads, head_size, dtype=torch.float32).numpy()
+            payload["joint_v"] = torch.randn(batch_size, joint_len, kv_heads, head_size, dtype=torch.float32).numpy()
+        np.savez(input_file, **payload)
 
         # Baseline (no SP)
         torch.multiprocessing.spawn(
             _run_attention_case,
-            args=(1, base_port, input_file, baseline_file, num_heads, head_size, 1, "strict", 1, None, "mem_efficient"),
+            args=(
+                1,
+                base_port,
+                input_file,
+                baseline_file,
+                num_heads,
+                head_size,
+                1,
+                "strict",
+                1,
+                None,
+                "mem_efficient",
+                num_kv_heads,
+                has_joint,
+            ),
             nprocs=1,
         )
 
@@ -549,6 +579,8 @@ def test_ulysses_uaa_hybrid_ring_matches_baseline() -> None:
                 ring_degree,
                 split_sizes,
                 "mem_efficient",
+                num_kv_heads,
+                has_joint,
             ),
             nprocs=sp_world_size,
         )
