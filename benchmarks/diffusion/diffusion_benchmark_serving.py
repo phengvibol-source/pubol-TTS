@@ -596,7 +596,9 @@ class CustomDataset(BaseDataset):
     - prompt (required): The text prompt for the request
     - width (optional): Image/video width
     - height (optional): Image height
+    - num_frames (optional): Number of video frames
     - num_inference_steps (optional): Number of diffusion steps
+    - fps (optional): Video frames per second
     - seed (optional): Random seed
     - image_paths (optional): List of input image paths for i2i/i2v/ti2i tasks
     - image_urls (optional): List of input image URLs (alternative to image_paths)
@@ -719,13 +721,17 @@ class CustomDataset(BaseDataset):
         prompt = item["prompt"]
         width = item.get("width", self.args.width)
         height = item.get("height", self.args.height)
+        num_frames = item.get("num_frames", self.args.num_frames)
         num_inference_steps = item.get("num_inference_steps", self.args.num_inference_steps)
+        fps = item.get("fps", self.args.fps)
         seed = item.get("seed", self.args.seed)
         reserved_keys = {
             "prompt",
             "width",
             "height",
+            "num_frames",
             "num_inference_steps",
+            "fps",
             "seed",
             "image_paths",
             "image_urls",
@@ -748,7 +754,9 @@ class CustomDataset(BaseDataset):
             extra_body=extra_body,
             width=width,
             height=height,
+            num_frames=num_frames,
             num_inference_steps=num_inference_steps,
+            fps=fps,
         )
 
     def get_requests(self) -> list[RequestFuncInput]:
@@ -1012,7 +1020,8 @@ def _make_warmup_request(
             num_inference_steps=args.warmup_num_inference_steps,
         )
     if args.task == "t2v":
-        warm_req = replace(warm_req, num_frames=1)
+        num_frames = args.warmup_num_frames if args.warmup_num_frames is not None else 1
+        warm_req = replace(warm_req, num_frames=num_frames)
     return warm_req
 
 
@@ -1029,9 +1038,11 @@ async def _run_warmups(
     warmup_concurrency = min(int(args.warmup_concurrency), len(warmup_requests))
     warmup_semaphore = asyncio.Semaphore(warmup_concurrency)
 
+    warmup_num_frames = args.warmup_num_frames if args.task == "t2v" and args.warmup_num_frames is not None else 1
     print(
         f"Running {len(warmup_requests)} warmup request(s) "
         f"with num_inference_steps={args.warmup_num_inference_steps} "
+        f"and num_frames={warmup_num_frames if args.task == 't2v' else None} "
         f"and warmup_concurrency={warmup_concurrency}..."
     )
 
@@ -1476,6 +1487,16 @@ if __name__ == "__main__":
         default=2,
         help="Number of inference steps used for warmup requests. "
         "Default is 2 to ensure at least one denoising step is executed.",
+    )
+    parser.add_argument(
+        "--warmup-num-frames",
+        type=int,
+        default=None,
+        help=(
+            "Number of frames used for T2V warmup requests. "
+            "Default keeps the existing lightweight T2V warmup at 1 frame; "
+            "set this to the measured frame count when warming torch.compile or CUDA graph shapes."
+        ),
     )
     parser.add_argument(
         "--warmup-concurrency",
