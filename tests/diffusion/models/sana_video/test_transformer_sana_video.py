@@ -474,6 +474,32 @@ def test_transformer_block_without_cross_attention_keeps_feed_forward_norm():
     assert isinstance(block.norm2, torch.nn.LayerNorm)
 
 
+def test_cross_attention_passes_boolean_keep_mask_to_backend(mocker):
+    """OmniAttention's FlashAttention backend asserts a 2D boolean keep-mask and
+    runs ``torch.any(~attention_mask)``; a float additive bias raises on GPU."""
+    from vllm_omni.diffusion.models.sana_video import SanaVideoTransformer3DModel
+
+    torch.manual_seed(7)
+    model = SanaVideoTransformer3DModel(**_TINY_CONFIG).eval()
+    spy = mocker.spy(model.transformer_blocks[0].attn2.attn, "forward")
+
+    torch.manual_seed(11)
+    hidden_states = torch.randn(1, 4, 3, 4, 4)
+    encoder_hidden_states = torch.randn(1, 5, 8)
+    encoder_attention_mask = torch.tensor([[1, 1, 1, 1, 0]])
+    timestep = torch.tensor([500.0])
+
+    with torch.no_grad():
+        model(hidden_states, encoder_hidden_states, timestep, encoder_attention_mask=encoder_attention_mask)
+
+    attn_metadata = spy.call_args.args[3]
+    assert attn_metadata is not None
+    mask = attn_metadata.attn_mask
+    assert mask.ndim == 2
+    assert mask.dtype == torch.bool
+    torch.testing.assert_close(mask, encoder_attention_mask.bool())
+
+
 def test_guidance_transformer_matches_diffusers_and_tuple_output():
     from diffusers import SanaVideoTransformer3DModel as DiffusersTransformer
 
