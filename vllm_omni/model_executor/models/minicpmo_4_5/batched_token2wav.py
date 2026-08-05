@@ -19,9 +19,9 @@ def _autocast_disabled(device: torch.device):
     """Disable any enclosing autocast region on ``device``.
 
     ``torch.amp.autocast`` resolves the autocast dtype for ``device_type``
-    while constructing the context, which raises on accelerators (e.g. Ascend
-    NPU) that never registered autocast support. Degrade to a no-op there: an
-    enclosing region can only exist on a device type torch already knows.
+    while constructing the context, which raises on accelerators that have not
+    registered autocast support. Degrade to a no-op there: an enclosing region
+    can only exist on a device type torch already knows.
     """
     try:
         return torch.amp.autocast(device.type, enabled=False)
@@ -194,13 +194,13 @@ class BatchedToken2Wav(nn.Module):
         *,
         x: torch.Tensor,
         mu: torch.Tensor,
-        time: torch.Tensor,
+        time_embedding: torch.Tensor,
         speakers: torch.Tensor,
         cond: torch.Tensor,
         cnn_cache: torch.Tensor | None,
         att_cache: torch.Tensor | None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        time_embedding = estimator.t_embedder(time).unsqueeze(1)
+        time_embedding = time_embedding.unsqueeze(1)
         width = int(x.shape[-1])
         speaker_features = speakers.unsqueeze(-1).expand(-1, -1, width)
         estimator_input = torch.cat((x, mu, speaker_features, cond), dim=1)
@@ -248,20 +248,31 @@ class BatchedToken2Wav(nn.Module):
         )
         timeline = 1 - torch.cos(timeline * 0.5 * torch.pi)
         time = timeline[0].expand(batch_size)
+        step_times: list[torch.Tensor] = []
+        step_dts: list[torch.Tensor] = []
+        dt = timeline[1] - timeline[0]
+        for step in range(self.n_timesteps):
+            step_times.append(torch.cat((time, time), dim=0))
+            step_dts.append(dt)
+            time = time + dt
+            if step + 1 < self.n_timesteps:
+                dt = timeline[step + 2] - time[0]
+        # Build timestep embeddings before estimator execution because the
+        # upstream embedder creates its frequency tensor on the host.
+        time_embeddings = tuple(estimator.t_embedder(step_time) for step_time in step_times)
         mu_cfg = torch.cat((mu, torch.zeros_like(mu)), dim=0)
         speakers_cfg = torch.cat((speakers, torch.zeros_like(speakers)), dim=0)
         cond_cfg = torch.cat((cond, torch.zeros_like(cond)), dim=0)
         next_cnn: list[torch.Tensor] = []
         next_att: list[torch.Tensor] = []
-        dt = timeline[1] - timeline[0]
-        for step in range(self.n_timesteps):
+        for step, dt in enumerate(step_dts):
             old_cnn = cnn_cache[step] if cnn_cache is not None else None
             old_att = att_cache[step] if att_cache is not None else None
             estimate, step_cnn, step_att = self._estimator_step(
                 estimator,
                 x=torch.cat((x, x), dim=0),
                 mu=mu_cfg,
-                time=torch.cat((time, time), dim=0),
+                time_embedding=time_embeddings[step],
                 speakers=speakers_cfg,
                 cond=cond_cfg,
                 cnn_cache=old_cnn,
@@ -270,9 +281,6 @@ class BatchedToken2Wav(nn.Module):
             conditional, unconditional = estimate.split(batch_size, dim=0)
             velocity = (1.0 + decoder.inference_cfg_rate) * conditional - decoder.inference_cfg_rate * unconditional
             x = x + dt * velocity
-            time = time + dt
-            if step + 1 < self.n_timesteps:
-                dt = timeline[step + 2] - time[0]
             next_cnn.append(step_cnn)
             next_att.append(step_att)
         return x, torch.stack(next_cnn), torch.stack(next_att)

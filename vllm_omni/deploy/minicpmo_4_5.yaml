@@ -62,6 +62,8 @@ stages:
   - stage_id: 2
     max_num_seqs: 4
     gpu_memory_utilization: 0.15
+    # Dynamic request bucketing cannot use the runner's outer full graph.
+    # The Code2Wav backend captures its static estimator buckets internally.
     enforce_eager: true
     enable_chunked_prefill: false
     max_num_batched_tokens: 65536
@@ -94,3 +96,9 @@ platforms:
         max_num_batched_tokens: 8192
         compilation_config:
           cudagraph_mode: PIECEWISE
+      - stage_id: 2
+        # Stage 2 stays outer-eager and captures only exact-shape CFM DiT
+        # estimator kernels through the NPU platform patch.
+        additional_config:
+          code2wav_enable_npu_graph: true
+          code2wav_max_npu_graphs: 32

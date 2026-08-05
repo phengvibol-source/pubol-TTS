@@ -50,8 +50,10 @@ class _FakeEstimator(nn.Module):
         self.blocks = [_FakeBlock()]
         self.cfg_batches: list[int] = []
         self.speaker_order: list[list[float]] = []
+        self.timestep_batches: list[int] = []
 
     def t_embedder(self, time):
+        self.timestep_batches.append(time.shape[0])
         return time[:, None]
 
     def blocks_forward_chunk(
@@ -116,6 +118,8 @@ class _FakeToken2Wav:
         self.source_cache_len = 2
         self.speech_window = torch.hamming_window(4, periodic=False)
         self.prompt_calls = 0
+        self.flow.eval()
+        self.hift.eval()
 
     def _prepare_prompt(self, prompt_wav):
         del prompt_wav
@@ -212,6 +216,23 @@ def test_adapter_runs_true_batch_cfg_and_splits_request_caches():
     assert cache0.data_ptr() != cache1.data_ptr()
     assert cache0[0, 0, 0, 0, 0].item() == 10
     assert cache1[0, 0, 0, 0, 0].item() == 20
+
+
+def test_estimator_timestep_embeddings_are_precomputed_per_cfm_call():
+    token2wav = _FakeToken2Wav()
+    adapter = BatchedToken2Wav(token2wav)
+    prompt = adapter.prepare_prompt("shared", "/fake/prompt.wav")
+    states = adapter.setup_batch(prompt, 2)
+    adapter.decode_batch(
+        torch.tensor([[10, 11], [20, 21]]),
+        prompt,
+        states,
+        last_chunk=False,
+    )
+
+    # Each eager Euler step keeps its original 2 * batch CFG shape while the
+    # timestep embedder remains outside graph capture.
+    assert token2wav.flow.decoder.estimator.timestep_batches == [4, 4, 4, 4]
 
 
 def test_fade_in_out_limits_overlap_to_available_previous_audio():
