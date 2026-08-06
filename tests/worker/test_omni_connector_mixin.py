@@ -17,6 +17,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 
+from vllm_omni.distributed.omni_connectors.factory import StageConnectorSet
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
@@ -116,6 +117,9 @@ class _FakeTPGroup:
 )
 def test_init_payload_connector_ownership(role, custom_func, expected):
     model_config = _make_model_config(custom_func=custom_func)
+    # Exercise the legacy config compatibility path; the typed empty plan
+    # takes precedence when present.
+    model_config.stage_connector_plan = None
     model_config.stage_connector_config = {
         "name": "MooncakeTransferEngineConnector",
         "extra": {"role": role},
@@ -123,14 +127,21 @@ def test_init_payload_connector_ownership(role, custom_func, expected):
 
     host = MixinHost()
     connector = MockConnector()
+    connector_set = StageConnectorSet(
+        receive=connector if role == "receiver" else None,
+        send=connector if role == "sender" else None,
+    )
     with (
-        patch.object(host, "_create_connector", return_value=connector) as create,
+        patch(
+            "vllm_omni.worker.omni_connector_model_runner_mixin.OmniConnectorFactory.create_stage_connectors",
+            return_value=connector_set,
+        ) as create,
         patch.object(host, "_load_custom_func", return_value=(None, None)),
     ):
         host.init_omni_connectors(model_config)
 
     assert (create.call_count == 1) is expected
-    assert (host._omni_connector is connector) is expected
+    assert (host._connectors is connector_set) is expected
     host.shutdown_omni_connectors()
 
 
