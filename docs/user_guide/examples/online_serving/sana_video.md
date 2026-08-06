@@ -13,6 +13,11 @@ Both checkpoints use 81 frames at 16 FPS as their standard generation
 profile, producing approximately five seconds of video. The examples below
 use BF16 and a single GPU.
 
+Run the native pipelines on the `TORCH_SDPA` or `CUDNN_ATTN` attention
+backend. On GPUs whose default is `FLASH_ATTN`, the text cross-attention mask
+is mishandled and the video degrades, so the commands below set the backend
+explicitly.
+
 ## Text-to-video
 
 Start the native T2V pipeline:
@@ -21,6 +26,7 @@ Start the native T2V pipeline:
 vllm serve Efficient-Large-Model/SANA-Video_2B_480p_diffusers \
   --omni \
   --model-class-name SanaVideoPipeline \
+  --diffusion-attention-backend TORCH_SDPA \
   --dtype bfloat16 \
   --port 8091
 ```
@@ -64,6 +70,7 @@ pipeline explicitly:
 vllm serve Efficient-Large-Model/SANA-Video_2B_480p_diffusers \
   --omni \
   --model-class-name SanaImageToVideoPipeline \
+  --diffusion-attention-backend TORCH_SDPA \
   --dtype bfloat16 \
   --port 8099
 ```
@@ -118,6 +125,33 @@ These helpers select `TORCH_SDPA` because the SANA-Video attention mask is
 not accepted by the AITER-backed Diffusers attention path. Requests use the
 same `/v1/videos` API as the native pipelines.
 
+## Parallelism
+
+The native pipelines support tensor parallelism and CFG parallelism, on the
+same attention backend as above. Tensor parallelism is limited to 2 GPUs.
+
+Tensor parallelism on 2 GPUs:
+
+```bash
+vllm serve Efficient-Large-Model/SANA-Video_2B_480p_diffusers \
+  --omni \
+  --model-class-name SanaVideoPipeline \
+  --diffusion-attention-backend TORCH_SDPA \
+  --tensor-parallel-size 2 \
+  --dtype bfloat16 \
+  --port 8091
+```
+
+For CFG parallelism on 2 GPUs, replace `--tensor-parallel-size 2` with
+`--cfg-parallel-size 2`; it splits the guided and unguided branches across the
+two GPUs and only helps when `guidance_scale` is above 1. Passing both flags
+combines the two on 4 GPUs.
+
+Whether tensor parallelism lowers latency depends on the interconnect. Each
+transformer block adds an all-reduce, so it speeds up generation only on fast
+GPU links such as NVLink and can be slower than a single GPU on PCIe-only
+systems. Measure on your hardware before enabling it.
+
 ## Generation parameters
 
 | Parameter | Standard value | Description |
@@ -139,8 +173,8 @@ corresponding Diffusers-adapter I2V request peaked at approximately 25.6 GiB.
 Available memory depends on the task, backend, allocator state, and software
 versions.
 
-- Native sequence/tensor/CFG parallelism and Cache-DiT are not validated in
-  this initial single-GPU implementation.
+- Native tensor parallelism (up to 2 GPUs) and CFG parallelism are supported.
+  Sequence parallelism and Cache-DiT are not yet available.
 - The Diffusers adapter is a compatibility path and does not provide native
   vLLM-Omni parallelism or continuous batching.
 - The native pipelines retain the checkpoint-compatible Diffusers scheduler.
