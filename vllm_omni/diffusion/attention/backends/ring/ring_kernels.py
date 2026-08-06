@@ -83,6 +83,19 @@ def pytorch_attn_forward(
     k = k.transpose(1, 2)
     v = v.transpose(1, 2)
 
+    # aten's _scaled_dot_product_{flash,efficient}_attention require Q and K to
+    # have equal head counts and do NOT expand KV for GQA/MQA, unlike the
+    # flash_attn package. Ulysses can hand us per-rank GQA shards (e.g. 16Q/4KV
+    # from 28Q/7KV @ U=2), so expand KV here to match Q. Same repeat_interleave
+    # pattern as SDPABackend for correctness parity.
+    if k.shape[1] != q.shape[1]:
+        assert q.shape[1] % k.shape[1] == 0, (
+            f"Q heads ({q.shape[1]}) must be a multiple of KV heads ({k.shape[1]}) for GQA."
+        )
+        repeat = q.shape[1] // k.shape[1]
+        k = k.repeat_interleave(repeat, dim=1)
+        v = v.repeat_interleave(repeat, dim=1)
+
     if op_type == "flash":
         out, lse = _scaled_dot_product_flash_attention(
             q,
