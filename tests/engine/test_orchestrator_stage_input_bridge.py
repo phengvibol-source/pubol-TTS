@@ -124,6 +124,9 @@ class FakePrewarmPool:
         self.submitted.append(request)
         return 0
 
+    async def _pick_or_select(self, _request_id):
+        return 0
+
     def get_bound_replica_id(self, _request_id):
         return 0
 
