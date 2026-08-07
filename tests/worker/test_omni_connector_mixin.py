@@ -21,7 +21,11 @@ from vllm_omni.distributed.omni_connectors.factory import StageConnectorSet
 from vllm_omni.distributed.omni_connectors.kv_transfer_manager import (
     OmniKVTransferManager,
 )
-from vllm_omni.distributed.omni_connectors.utils.config import StageConnectorPlan
+from vllm_omni.distributed.omni_connectors.utils.config import (
+    ConnectorSpec,
+    StageConnectorPlan,
+    StageConnectorSpec,
+)
 from vllm_omni.distributed.omni_connectors.utils.kv_utils import KVTPTopology
 from vllm_omni.outputs import OmniConnectorOutput
 from vllm_omni.worker.omni_connector_model_runner_mixin import (
@@ -63,10 +67,16 @@ def _make_model_config(
     async_chunk: bool = False,
     worker_type: str = "ar",
     custom_func: str | None = None,
+    inbound_from: int | None = None,
 ) -> SimpleNamespace:
+    inbound = (
+        StageConnectorSpec(inbound_from, stage_id, ConnectorSpec("SharedMemoryConnector"))
+        if inbound_from is not None
+        else None
+    )
     return SimpleNamespace(
         stage_id=stage_id,
-        stage_connector_plan=StageConnectorPlan(),
+        stage_connector_plan=StageConnectorPlan(inbound=inbound),
         async_chunk=async_chunk,
         worker_type=worker_type,
         custom_process_next_stage_input_func=custom_func,
@@ -828,12 +838,12 @@ class TestSendChunkCachesMapping(unittest.TestCase):
 class TestLocalPayloadCacheLifecycle(unittest.TestCase):
     """Unit tests for the local payload cache API (RFC §2.4)."""
 
-    def _make_host(self) -> MixinHost:
+    def _make_host(self, *, stage_id: int = 0, inbound_from: int | None = None) -> MixinHost:
         host = MixinHost()
         host.init_omni_connectors(
-            model_config=_make_model_config(stage_id=0),
+            model_config=_make_model_config(stage_id=stage_id, inbound_from=inbound_from),
         )
-        host._stage_id = 0
+        host._stage_id = stage_id
         return host
 
     def test_put_get_pop(self):
@@ -859,9 +869,8 @@ class TestLocalPayloadCacheLifecycle(unittest.TestCase):
         host.shutdown_omni_connectors()
 
     def test_rank0_only_polls_connector_for_tp_full_payload(self):
-        host = self._make_host()
+        host = self._make_host(stage_id=2, inbound_from=1)
         host._connectors.receive = MagicMock()
-        host._stage_id = 2
         host._local_rank = 0
         host._request_ids_mapping["r1"] = "ext-r1"
         host._get_req_chunk["r1"] = 0
@@ -883,9 +892,8 @@ class TestLocalPayloadCacheLifecycle(unittest.TestCase):
         host.shutdown_omni_connectors()
 
     def test_tp_follower_skips_connector_poll_for_full_payload(self):
-        host = self._make_host()
+        host = self._make_host(stage_id=2, inbound_from=1)
         host._connectors.receive = MagicMock()
-        host._stage_id = 2
         host._local_rank = 1
         host._request_ids_mapping["r1"] = "ext-r1"
         host._get_req_chunk["r1"] = 0
@@ -925,7 +933,12 @@ class TestTPAsyncChunkFanout(unittest.TestCase):
     def _make_host(self, rank: int) -> MixinHost:
         host = MixinHost()
         host.init_omni_connectors(
-            model_config=_make_model_config(stage_id=2, async_chunk=True, worker_type="gen"),
+            model_config=_make_model_config(
+                stage_id=2,
+                async_chunk=True,
+                worker_type="gen",
+                inbound_from=1,
+            ),
         )
         host._connectors.receive = MagicMock()
         host._stage_id = 2
@@ -1061,7 +1074,11 @@ class TestAsyncPayloadLifecycle(unittest.TestCase):
     def test_send_side_request_payload_not_cleared_before_payload_is_consumable(self):
         host = MixinHost()
         host.init_omni_connectors(
-            model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type="ar"),
+            model_config=_make_model_config(
+                stage_id=1,
+                async_chunk=True,
+                worker_type="ar",
+            ),
         )
         host._request_ids_mapping["r1"] = "r1"
         payload = {
@@ -1117,7 +1134,12 @@ class TestAsyncPayloadLifecycle(unittest.TestCase):
     def test_ar_metadata_only_followup_chunk_does_not_rewake_request(self):
         host = MixinHost()
         host.init_omni_connectors(
-            model_config=_make_model_config(stage_id=1, async_chunk=True, worker_type="ar"),
+            model_config=_make_model_config(
+                stage_id=1,
+                async_chunk=True,
+                worker_type="ar",
+                inbound_from=0,
+            ),
         )
         host._connectors.receive = MagicMock()
         host._stage_id = 1
@@ -1156,7 +1178,12 @@ class TestAsyncPayloadLifecycle(unittest.TestCase):
     def test_non_ar_recv_does_not_overwrite_unconsumed_staged_chunk(self):
         host = MixinHost()
         host.init_omni_connectors(
-            model_config=_make_model_config(stage_id=2, async_chunk=True, worker_type="gen"),
+            model_config=_make_model_config(
+                stage_id=2,
+                async_chunk=True,
+                worker_type="gen",
+                inbound_from=1,
+            ),
         )
         host._connectors.receive = MagicMock()
         host._stage_id = 2
@@ -1181,7 +1208,12 @@ class TestAsyncPayloadLifecycle(unittest.TestCase):
     def test_non_ar_recv_waits_for_scheduler_handoff_before_fetching_next_chunk(self):
         host = MixinHost()
         host.init_omni_connectors(
-            model_config=_make_model_config(stage_id=2, async_chunk=True, worker_type="gen"),
+            model_config=_make_model_config(
+                stage_id=2,
+                async_chunk=True,
+                worker_type="gen",
+                inbound_from=1,
+            ),
         )
         host._connectors.receive = MagicMock()
         host._stage_id = 2
@@ -1250,7 +1282,7 @@ class TestRankAwareKVRouting(unittest.TestCase):
         self.assertEqual(host.get_rank_aware_kv_keys("req", from_stage=0, to_stage=1), expected)
         host.shutdown_omni_connectors()
 
-    def test_init_uses_effective_manager_tp2_topology(self):
+    def test_init_uses_effective_manager_tp2_topology_for_owned_direction(self):
         model_config = _make_model_config(stage_id=0)
         model_config.omni_kv_config = {
             "need_send_cache": True,
@@ -1269,12 +1301,17 @@ class TestRankAwareKVRouting(unittest.TestCase):
 
         expected = ["req_0_0_1_1"]
         self.assertEqual(host.get_rank_aware_kv_send_keys("req", from_stage=0, to_stage=1), expected)
-        self.assertEqual(host.get_rank_aware_kv_keys("req", from_stage=0, to_stage=1), expected)
+        self.assertEqual(
+            host.get_rank_aware_kv_keys("req", from_stage=0, to_stage=1),
+            ["omni_0_to_1_kv_cache_req"],
+        )
         rank_mapping = host.get_kv_rank_mapping()
-        self.assertEqual(rank_mapping["recv"]["from_tp"], 2)
-        self.assertEqual(rank_mapping["recv"]["to_tp"], 2)
+        self.assertEqual(rank_mapping["recv"]["from_tp"], 1)
+        self.assertEqual(rank_mapping["recv"]["to_tp"], 1)
         self.assertEqual(rank_mapping["send"]["from_tp"], 2)
         self.assertEqual(rank_mapping["send"]["to_tp"], 2)
+        self.assertIsNotNone(manager.kv_send_key_builder)
+        self.assertIsNone(manager.kv_recv_key_builder)
         host.shutdown_omni_connectors()
 
     def test_send_keys_route_from_rank_gt_to_rank(self):
