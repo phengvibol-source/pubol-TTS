@@ -27,6 +27,42 @@ from .offload_plan import OffloadPlan, get_offload_plan
 logger = init_logger(__name__)
 
 
+def _flatten_for_offload(tensor: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
+    """Return packed storage order and the stride needed to restore it.
+
+    Online-quantized kernels may require a packed non-row-major weight layout.
+    Preserve such dense layouts; tensors with holes or overlap retain the
+    historical contiguous fallback.
+    """
+    shape = tuple(tensor.shape)
+    stride = tuple(tensor.stride())
+    expected_stride = 1
+    for size, dim_stride in sorted(zip(shape, stride), key=lambda item: item[1]):
+        if size <= 1:
+            continue
+        if dim_stride != expected_stride:
+            return tensor.flatten(), None
+        expected_stride *= size
+    if expected_stride != tensor.numel():
+        return tensor.flatten(), None
+    storage_order = tensor.as_strided(
+        (tensor.numel(),),
+        (1,),
+        tensor.storage_offset(),
+    )
+    return storage_order, stride
+
+
+def _restore_from_offload(
+    flat_storage: torch.Tensor,
+    shape: torch.Size | tuple[int, ...],
+    stride: tuple[int, ...] | None,
+) -> torch.Tensor:
+    if stride is None:
+        return flat_storage.view(shape)
+    return flat_storage.as_strided(shape, stride)
+
+
 class LayerwiseOffloadHook(ModelHook):
     """Hook for layerwise (transformer-block-wise) CPU offloading.
 
@@ -154,7 +190,8 @@ class LayerwiseOffloadHook(ModelHook):
             current_offset = 0
             for name, original_tensor, local_tensor in weights_with_local:
                 numel = local_tensor.numel()
-                cpu_tensor[current_offset : current_offset + numel].copy_(local_tensor.flatten())
+                storage_order, original_stride = _flatten_for_offload(local_tensor)
+                cpu_tensor[current_offset : current_offset + numel].copy_(storage_order)
                 if dtype not in dtype_metadata:
                     dtype_metadata[dtype] = []
                 dtype_metadata[dtype].append(
@@ -163,6 +200,7 @@ class LayerwiseOffloadHook(ModelHook):
                         "offset": current_offset,
                         "numel": numel,
                         "shape": local_tensor.shape,
+                        "stride": original_stride,
                     }
                 )
 
@@ -215,10 +253,10 @@ class LayerwiseOffloadHook(ModelHook):
                 target_param_or_buf = (
                     layer_params[target_name] if target_name in layer_params else layer_bufs[target_name]
                 )
-
+                flat_storage = gpu_weight[metadata["offset"] : metadata["offset"] + metadata["numel"]]
                 LayerwiseOffloadHook._set_tensor_storage(
                     target_param_or_buf,
-                    gpu_weight[metadata["offset"] : metadata["offset"] + metadata["numel"]].view(metadata["shape"]),
+                    _restore_from_offload(flat_storage, metadata["shape"], metadata["stride"]),
                 )
 
         self._prefetch_done = evt
@@ -290,6 +328,8 @@ def enable_plan_encoder_layerwise_offload(
     """Apply rank-local layerwise hooks to plan-declared encoder stacks."""
     if plan is None or name not in plan.encoder_block_attrs:
         return False
+    if getattr(module, "is_loaded", True) is False:
+        return False
     if not callable(getattr(module, "load_to_device", None)) or not callable(getattr(module, "offload_to_cpu", None)):
         raise ValueError(
             f"Encoder {name!r} declares blockwise offload paths but must "
@@ -298,35 +338,41 @@ def enable_plan_encoder_layerwise_offload(
     if getattr(module, "_omni_layerwise_enabled", False):
         return True
 
-    hooks: list[LayerwiseOffloadHook] = []
+    block_paths = plan.encoder_block_attrs[name]
+    if not block_paths:
+        raise ValueError(f"Encoder {name!r} declares no blockwise offload paths")
     block_groups: list[nn.ModuleList] = []
-    for block_path in plan.encoder_block_attrs[name]:
+    for block_path in block_paths:
         try:
             blocks = attrgetter(block_path)(module)
-        except AttributeError:
-            logger.warning("Encoder offload path %s.%s was not found", name, block_path)
-            continue
+        except AttributeError as exc:
+            raise ValueError(f"Encoder offload path {name}.{block_path} was not found") from exc
         if not isinstance(blocks, nn.ModuleList) or len(blocks) <= 1:
-            logger.warning(
-                "Encoder offload path %s.%s is not a streamable block list",
-                name,
-                block_path,
+            raise ValueError(
+                f"Encoder offload path {name}.{block_path} must resolve to an nn.ModuleList with at least two blocks"
             )
-            continue
-        group_hooks = [apply_block_hook(blocks[-1], blocks[0], device, stream, pin_memory)]
-        group_hooks.extend(
-            apply_block_hook(block, blocks[index + 1], device, stream, pin_memory)
-            for index, block in enumerate(blocks[:-1])
-        )
-        for index, hook in enumerate(group_hooks):
-            hook._prev_hook = group_hooks[index - 1]
-        hooks.extend(group_hooks)
         block_groups.append(blocks)
 
-    if not hooks:
-        return False
+    hooks: list[LayerwiseOffloadHook] = []
+    try:
+        for blocks in block_groups:
+            group_hooks = [apply_block_hook(blocks[-1], blocks[0], device, stream, pin_memory)]
+            group_hooks.extend(
+                apply_block_hook(block, blocks[index + 1], device, stream, pin_memory)
+                for index, block in enumerate(blocks[:-1])
+            )
+            for index, hook in enumerate(group_hooks):
+                hook._prev_hook = group_hooks[index - 1]
+            hooks.extend(group_hooks)
+    except Exception:
+        for blocks in block_groups:
+            for block in blocks:
+                remove_block_hook(block)
+        raise
+
     module._omni_layerwise_hooks = hooks
     module._omni_layerwise_block_groups = block_groups
+    module._omni_layerwise_pin_memory = pin_memory
     module._omni_layerwise_enabled = True
     logger.info(
         "Enabled rank-local layerwise offload for encoder %s (%d blocks across %d stacks)",
@@ -381,7 +427,9 @@ class LayerWiseOffloadBackend(OffloadBackend):
                 f"Encoder {name!r} declares blockwise offload paths but must "
                 "implement load_to_device() and offload_to_cpu()"
             )
-        if selected and stage_on_demand and callable(offload_to_cpu):
+        if selected and stage_on_demand:
+            if not callable(offload_to_cpu):
+                raise ValueError(f"Component {name!r} requires offload_to_cpu() for staged offload")
             offload_to_cpu()
             self._staged_components.append(module)
             logger.info("Prepared %s for pipeline-managed staged offload", name)
@@ -401,38 +449,49 @@ class LayerWiseOffloadBackend(OffloadBackend):
         if not modules.dits and self.config.offloads(DIT_COMPONENT):
             logger.warning("No DiT/transformer modules found, skipping layer-wise offloading")
 
-        for enc, enc_name in zip(modules.encoders, modules.encoder_names):
-            selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
-            blockwise = selected and enable_plan_encoder_layerwise_offload(
-                enc,
-                enc_name,
-                plan,
-                device=self.device,
-                stream=self.copy_stream,
-                pin_memory=self.config.pin_cpu_memory,
-            )
-            if blockwise:
-                self._encoder_modules.append(enc)
-            self._prepare_component(
-                enc,
-                enc_name,
-                selected=selected,
-                blockwise=blockwise,
-                stage_on_demand=bool(selected and plan is not None and enc_name in plan.on_demand_component_paths),
-            )
-
-        for vae, vae_name in zip(modules.vaes, modules.vae_names):
-            selected = self.config.offloads(VAE_COMPONENT)
-            try:
-                self._prepare_component(
-                    vae,
-                    vae_name,
-                    selected=selected,
-                    blockwise=False,
-                    stage_on_demand=bool(selected and plan is not None and vae_name in plan.on_demand_component_paths),
+        try:
+            for enc, enc_name in zip(modules.encoders, modules.encoder_names):
+                selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
+                blockwise = selected and enable_plan_encoder_layerwise_offload(
+                    enc,
+                    enc_name,
+                    plan,
+                    device=self.device,
+                    stream=self.copy_stream,
+                    pin_memory=self.config.pin_cpu_memory,
                 )
-            except Exception as exc:
-                logger.debug("Failed to prepare VAE %s: %s", vae_name, exc)
+                if blockwise:
+                    self._encoder_modules.append(enc)
+                self._prepare_component(
+                    enc,
+                    enc_name,
+                    selected=selected,
+                    blockwise=blockwise,
+                    stage_on_demand=bool(selected and plan is not None and enc_name in plan.on_demand_component_paths),
+                )
+
+            for vae, vae_name in zip(modules.vaes, modules.vae_names):
+                selected = self.config.offloads(VAE_COMPONENT)
+                try:
+                    self._prepare_component(
+                        vae,
+                        vae_name,
+                        selected=selected,
+                        blockwise=False,
+                        stage_on_demand=bool(
+                            selected and plan is not None and vae_name in plan.on_demand_component_paths
+                        ),
+                    )
+                except Exception as exc:
+                    if selected:
+                        raise RuntimeError(f"Failed to prepare selected VAE {vae_name!r}") from exc
+                    logger.debug("Failed to prepare VAE %s: %s", vae_name, exc)
+        except Exception:
+            for module in self._encoder_modules:
+                disable_plan_encoder_layerwise_offload(module)
+            self._encoder_modules.clear()
+            self._staged_components.clear()
+            raise
 
         # Move resident modules to GPU (small modules needed every forward)
         for name, module in zip(modules.resident_names, modules.resident_modules):

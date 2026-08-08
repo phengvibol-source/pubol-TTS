@@ -39,6 +39,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from vllm.logger import init_logger
 
+from vllm_omni.diffusion.offloader.module_residency import PinnedModuleStager
+
 MINIMAX_H3_QWEN3VL_SELECTED_LM_LAYER = 50
 MINIMAX_H3_QWEN3VL_HIDDEN_DIM = 5120
 
@@ -1067,16 +1069,25 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             # Listed in full: this aborts startup, so the message is the only diagnostic.
             raise RuntimeError(f"MiniMax H3 text encoder weights not loaded: {len(missing)} params: {missing}")
 
+    def _get_layerwise_non_block_stager(self) -> PinnedModuleStager:
+        stager = getattr(self, "_omni_layerwise_non_block_stager", None)
+        if stager is None:
+            non_block_modules = [child for name, child in self.vision.named_children() if name != "blocks"]
+            non_block_modules.extend(child for name, child in self.text_model.named_children() if name != "layers")
+            module_view = nn.ModuleList(non_block_modules)
+            stager = PinnedModuleStager(
+                module_view,
+                self.device_target,
+                pin_memory=getattr(self, "_omni_layerwise_pin_memory", True),
+            )
+            self._omni_layerwise_non_block_stager = stager
+        return stager
+
     def load_to_device(self) -> None:
         if not self.is_loaded:
             return
         if getattr(self, "_omni_layerwise_enabled", False):
-            for name, child in self.vision.named_children():
-                if name != "blocks":
-                    child.to(self.device_target)
-            for name, child in self.text_model.named_children():
-                if name != "layers":
-                    child.to(self.device_target)
+            self._get_layerwise_non_block_stager().load()
             return
         self.vision.to(self.device_target)
         self.text_model.to(self.device_target)
@@ -1087,13 +1098,11 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         if getattr(self, "_omni_layerwise_enabled", False):
             for hook in self._omni_layerwise_hooks:
                 hook.offload_layer()
-            for name, child in self.vision.named_children():
-                if name != "blocks":
-                    child.to("cpu")
-            for name, child in self.text_model.named_children():
-                if name != "layers":
-                    child.to("cpu")
-            torch.accelerator.empty_cache()
+            stager = self._get_layerwise_non_block_stager()
+            was_loaded = stager.loaded
+            stager.offload()
+            if not was_loaded:
+                torch.accelerator.empty_cache()
             return
         self.vision.to("cpu")
         self.text_model.to("cpu")
@@ -1114,6 +1123,7 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
 
         self._omni_layerwise_hooks = []
         self._omni_layerwise_block_groups = []
+        self._omni_layerwise_pin_memory = pin_memory
         copy_stream = current_omni_platform.Stream()
         for blocks in (self.vision.blocks, self.text_model.layers):
             if len(blocks) <= 1:
@@ -1158,31 +1168,33 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
         video_grid_thw: torch.Tensor | None = None,
     ) -> torch.Tensor:
         device = self.device_target
-        ids = input_ids.to(device, torch.long)[None]
-        attention_mask = torch.ones_like(ids)
-        mm_types = torch.zeros_like(ids, dtype=torch.int32)
-        mm_types[ids == self.image_token_id] = 1
-        mm_types[ids == self.video_token_id] = 2
-
-        inputs_embeds = self.text_model.embed_tokens(ids)
+        with torch.profiler.record_function("minimax_h3.encoder.prepare_inputs"):
+            ids = input_ids.to(device, torch.long)[None]
+            attention_mask = torch.ones_like(ids)
+            mm_types = torch.zeros_like(ids, dtype=torch.int32)
+            mm_types[ids == self.image_token_id] = 1
+            mm_types[ids == self.video_token_id] = 2
+            inputs_embeds = self.text_model.embed_tokens(ids)
         image_mask = None
         video_mask = None
         deepstack_image_embeds: list[torch.Tensor] | None = None
         deepstack_video_embeds: list[torch.Tensor] | None = None
 
         if pixel_values is not None:
-            image_embeds, deepstack_image_embeds = self.vision(
-                pixel_values.to(device, torch.bfloat16),
-                image_grid_thw.to(device, torch.long),
-            )
+            with torch.profiler.record_function("minimax_h3.encoder.vision_image"):
+                image_embeds, deepstack_image_embeds = self.vision(
+                    pixel_values.to(device, torch.bfloat16),
+                    image_grid_thw.to(device, torch.long),
+                )
             image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             image_mask, _ = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, image_features=image_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(image_mask, image_embeds)
         if pixel_values_videos is not None:
-            video_embeds, deepstack_video_embeds = self.vision(
-                pixel_values_videos.to(device, torch.bfloat16),
-                video_grid_thw.to(device, torch.long),
-            )
+            with torch.profiler.record_function("minimax_h3.encoder.vision_video"):
+                video_embeds, deepstack_video_embeds = self.vision(
+                    pixel_values_videos.to(device, torch.bfloat16),
+                    video_grid_thw.to(device, torch.long),
+                )
             video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             _, video_mask = self._get_placeholder_mask(ids, inputs_embeds=inputs_embeds, video_features=video_embeds)
             inputs_embeds = inputs_embeds.masked_scatter(video_mask, video_embeds)
@@ -1202,12 +1214,13 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             attention_mask=attention_mask,
             spatial_merge_size=int(self.vision.config.spatial_merge_size),
         )
-        hidden = self.text_model(
-            inputs_embeds,
-            positions,
-            visual_pos_masks=visual_pos_masks,
-            deepstack_visual_embeds=deepstack_visual_embeds,
-        )[0]
+        with torch.profiler.record_function("minimax_h3.encoder.text_model"):
+            hidden = self.text_model(
+                inputs_embeds,
+                positions,
+                visual_pos_masks=visual_pos_masks,
+                deepstack_visual_embeds=deepstack_visual_embeds,
+            )[0]
         expected = (int(ids.shape[1]), MINIMAX_H3_QWEN3VL_HIDDEN_DIM)
         if tuple(hidden.shape) != expected:
             raise ValueError(f"unexpected Qwen3-VL hidden shape {tuple(hidden.shape)}, expected {expected}")
@@ -1296,7 +1309,8 @@ class MiniMaxH3Qwen3VLEncoder(nn.Module):
             pixel_values_videos=pixel_values_videos,
             video_grid_thw=video_grid_thw,
         )
-        return hidden.cpu()
+        with torch.profiler.record_function("minimax_h3.encoder.output_to_cpu"):
+            return hidden.cpu()
 
     def forward(
         self,

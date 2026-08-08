@@ -36,6 +36,8 @@ from .base import (
 )
 from .block_discovery import get_blocks_from_dit
 from .layerwise_backend import (
+    _flatten_for_offload,
+    _restore_from_offload,
     disable_plan_encoder_layerwise_offload,
     enable_plan_encoder_layerwise_offload,
 )
@@ -187,7 +189,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         if m["name"] in self.next_block_parameters
                         else self.next_block_buffers[m["name"]]
                     )
-                    repoint.append((target, dtype, m["offset"], m["numel"], m["shape"]))
+                    repoint.append((target, dtype, m["offset"], m["numel"], m["shape"], m["stride"]))
             self._cached_repoint.append(repoint)
 
         # Pre-compute AG output sizes (avoid sum() per layer).
@@ -253,6 +255,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             current_offset = 0
             for name, original_tensor, local_tensor in weights_with_local:
                 numel = local_tensor.numel()
+                storage_order, original_stride = _flatten_for_offload(local_tensor)
                 if dtype not in dtype_metadata:
                     dtype_metadata[dtype] = []
                 # Offsets remain relative to the FULL flattened buffer
@@ -263,6 +266,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                         "offset": current_offset,
                         "numel": numel,
                         "shape": local_tensor.shape,
+                        "stride": original_stride,
                     }
                 )
 
@@ -274,7 +278,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
                     src_end = overlap_end - current_offset
                     dst_start = overlap_start - shard_start
                     dst_end = overlap_end - shard_start
-                    shard[dst_start:dst_end].copy_(local_tensor.flatten()[src_start:src_end])
+                    shard[dst_start:dst_end].copy_(storage_order[src_start:src_end])
 
                 # Replace original tensor with placeholder (frees CPU storage)
                 set_tensor_storage(
@@ -374,10 +378,11 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             self._shared_slot_group[slot] = self._group_id
 
         # Re-point using cached metadata (avoids per-layer dict lookups).
-        for target, dtype, offset, numel, shape in self._cached_repoint[slot]:
+        for target, dtype, offset, numel, shape, stride in self._cached_repoint[slot]:
+            flat_storage = gpu_weights[dtype][offset : offset + numel]
             set_tensor_storage(
                 target,
-                gpu_weights[dtype][offset : offset + numel].view(shape),
+                _restore_from_offload(flat_storage, shape, stride),
             )
 
     def get_weights(self, slot: int) -> dict[torch.dtype, torch.Tensor] | None:
@@ -1135,7 +1140,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             coord.ranks,
         )
 
-    def _register_on_demand_hook(self, module: nn.Module, label: str, *, stage_on_demand: bool = False) -> None:
+    def _register_on_demand_hook(
+        self,
+        module: nn.Module,
+        label: str,
+        *,
+        stage_on_demand: bool = False,
+        blockwise: bool = False,
+    ) -> None:
         """Prepare a pipeline-managed stage component or keep it resident.
 
         Components that expose an explicit stage lifecycle are initially
@@ -1144,9 +1156,17 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         generic post-forward hook can disrupt the DiT prefetch streams.
         """
         offload_to_cpu = getattr(module, "offload_to_cpu", None)
-        if stage_on_demand and callable(offload_to_cpu):
+        if stage_on_demand:
+            if not callable(offload_to_cpu):
+                raise ValueError(f"Component {label!r} requires offload_to_cpu() for staged offload")
             offload_to_cpu()
             logger.info("Prepared %s (%s) for pipeline-managed staged offload", label, module.__class__.__name__)
+            return
+        if blockwise:
+            load_to_device = getattr(module, "load_to_device", None)
+            if not callable(load_to_device):
+                raise ValueError(f"Encoder {label!r} requires load_to_device() for blockwise offload")
+            load_to_device()
             return
         module.to(self.device)
         logger.info("Moved %s (%s) to GPU (resident)", label, module.__class__.__name__)
@@ -1412,22 +1432,28 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # Stage selected encoders/VAEs on demand; unselected components remain
         # resident. Planned encoder block stacks use rank-local hooks so their
         # TP layout never enters the DiT AllGather group.
-        for enc, enc_name in zip(modules.encoders, modules.encoder_names):
-            selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
-            if selected:
-                self._try_layerwise_offload_encoder(enc, enc_name, plan)
-            self._register_on_demand_hook(
-                enc,
-                enc_name,
-                stage_on_demand=bool(selected and plan is not None and enc_name in plan.on_demand_component_paths),
-            )
-        for vae, vae_name in zip(modules.vaes, modules.vae_names):
-            selected = self.config.offloads(VAE_COMPONENT)
-            self._register_on_demand_hook(
-                vae,
-                vae_name,
-                stage_on_demand=bool(selected and plan is not None and vae_name in plan.on_demand_component_paths),
-            )
+        try:
+            for enc, enc_name in zip(modules.encoders, modules.encoder_names):
+                selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
+                blockwise = bool(selected and self._try_layerwise_offload_encoder(enc, enc_name, plan))
+                self._register_on_demand_hook(
+                    enc,
+                    enc_name,
+                    blockwise=blockwise,
+                    stage_on_demand=bool(selected and plan is not None and enc_name in plan.on_demand_component_paths),
+                )
+            for vae, vae_name in zip(modules.vaes, modules.vae_names):
+                selected = self.config.offloads(VAE_COMPONENT)
+                self._register_on_demand_hook(
+                    vae,
+                    vae_name,
+                    stage_on_demand=bool(selected and plan is not None and vae_name in plan.on_demand_component_paths),
+                )
+        except Exception:
+            for module in self._encoder_modules:
+                disable_plan_encoder_layerwise_offload(module)
+            self._encoder_modules.clear()
+            raise
 
         # Move resident modules to GPU (small modules needed every forward)
         for name, module in zip(modules.resident_names, modules.resident_modules):

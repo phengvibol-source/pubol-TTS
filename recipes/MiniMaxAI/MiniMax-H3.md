@@ -87,6 +87,56 @@ same time on a host sized for this minimum.
 The consumer-GPU profiles below are HBM budgets only. They still require the
 host-RAM budget above.
 
+### Choose an offload policy by deployment situation
+
+The three components execute at different frequencies: the text encoder runs
+once while building conditioning, DiT blocks run at every denoising step, and
+the VAEs run only during input encoding or final decode. Choose placement from
+the bottleneck observed on the target request instead of automatically
+streaming every component.
+
+| Deployment situation | Strategy and component list | Kept resident | Expected trade-off |
+|---|---|---|---|
+| Complete pipeline fits; lowest latency | No offload | DiT, encoder, VAEs | Highest HBM, no weight-transfer overhead |
+| One GPU (for example a 96 GiB capacity target) misses mainly at encoder peak | Ordinary layerwise: `text_encoder` | DiT and VAEs | Removes the large Qwen peak without adding DiT transfers to every denoise step |
+| One GPU needs the lowest practical HBM | Ordinary layerwise: `dit,text_encoder,vae` | DiT non-block modules only | Largest capacity gain, highest PCIe/NVLink transfer cost |
+| TP1 multi-GPU and host RAM per worker is the constraint | DLO+AllGather: `dit,text_encoder,vae` | DiT non-block modules only | Host DiT shards are divided across the DLO group; requires synchronized ranks |
+| TP, HSDP, independent request waves, or online FP8 | DLO + `--dlo-no-use-allgather`: `dit,text_encoder,vae` | Optional resident DiT prefix | Preserves standard-loader tensor layout and avoids the DLO weight collective; host shards are not divided by DLO |
+| Encode/decode latency matters and HBM can hold encoder plus VAEs | DLO: `dit` | Encoder and VAEs | Saves DiT residency while avoiding conditioning/decode transfers |
+| Keep final decode fast | DLO: `dit,text_encoder` | VAEs | Saves encoder and DiT memory; decode starts without a VAE H2D transfer |
+| Keep prompt/reference encoding fast | DLO: `dit,vae` | Text encoder | Useful for repeated prompt/reference-heavy requests when encoder HBM fits |
+
+Omitting `--layerwise-offload-components` selects all three supported
+components. DLO always requires `dit`; use ordinary
+`--enable-layerwise-offload` for encoder-only or VAE-only placement. H3
+declares a block or stage lifecycle for each selectable component; an invalid
+declared path fails startup instead of silently keeping that component
+resident. Other models without a component lifecycle keep that component
+resident for backward compatibility.
+
+The 96 GiB row is a decision rule, not a memory guarantee. Resolution, frame
+count, attention backend, VAE tiling, quantization, and allocator fragmentation
+all affect peak HBM. Start with `text_encoder`, measure a real target request,
+and add `vae` or `dit` only if the observed peak still does not fit.
+
+Reproduce the same downstream decisions with the checked-in validation script:
+
+```bash
+SCRIPT=examples/offline_inference/minimax_h3/dlo_dp2_lifecycle.py
+python "${SCRIPT}" --model /path/to/FL2VA --mode resident-single --runs 2
+python "${SCRIPT}" --model /path/to/FL2VA --mode layerwise-single \
+  --components text_encoder --runs 2
+python "${SCRIPT}" --model /path/to/FL2VA --mode dlo-dp2 \
+  --components dit,text_encoder,vae --runs 2
+python "${SCRIPT}" --model /path/to/FL2VA --mode dlo-tp2 \
+  --components dit,text_encoder,vae --quantization fp8 --runs 2
+```
+
+The script validates the failure/recovery path for DP2, exact media shapes and
+rates, per-run output hashes, sampled peak HBM, and worker cleanup. Its default
+two denoising steps make it a placement/lifecycle test; raise `--steps` for a
+quality or production-latency study.
+
 ### Single GPU: blockwise capacity path
 
 Use ordinary layerwise offload when one GPU cannot keep the Qwen3-VL encoder
@@ -401,10 +451,21 @@ For example, keep the first main block's attention projections in BF16 with:
   '{"transformer":{"method":"fp8","ignored_layers":["blocks.0.attn.qkv_proj","blocks.0.attn.out_proj"]}}'
 ```
 
-The structured option replaces `--quantization fp8`. Online FP8 is currently
-incompatible with H3 layerwise offload because the offload path produces a
-weight stride rejected by the Cutlass FP8 kernel. Use resident FP8 with tensor
-parallelism and VAE tiling instead.
+The structured option replaces `--quantization fp8`. H3 preserves the physical
+stride of online-FP8 weights across ordinary layerwise offload and the
+rank-local DLO path. For TP, independent DP requests, or global FP8, combine
+FP8 with DLO without AllGather:
+
+```bash
+--quantization fp8 \
+--enable-distributed-layerwise-offload \
+--layerwise-offload-components dit,text_encoder,vae \
+--dlo-no-use-allgather
+```
+
+DLO+AllGather rejects online quantization because that path reconstructs mmap
+weight shards before device-side online quantization. Use the rank-local form
+above, or use resident FP8 when the complete pipeline fits.
 
 ## HTTP API examples
 
@@ -677,7 +738,8 @@ reduction.
 - H3 currently executes one generation request per diffusion batch.
 - The first regional-compile request is a warmup and should not be included in
   steady-state performance measurements.
-- Online FP8 is not compatible with layerwise offload.
+- Online FP8 supports ordinary layerwise offload and DLO with
+  `--dlo-no-use-allgather`; DLO+AllGather remains unsupported.
 - Image+audio Ref2VA accepts exactly one image and one audio reference.
 - Video Ref2VA accepts one or more video files, but not an additional standalone
   audio reference.
