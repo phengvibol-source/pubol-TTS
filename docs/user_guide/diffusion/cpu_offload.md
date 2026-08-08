@@ -115,7 +115,7 @@ works for these models too -- each component declares its own block container vi
 
 Layerwise offloading keeps only one transformer block on GPU at a time.
 
-As each block completes, the next block is prefetched to GPU while the current block is freed. The pre and forward hooks utilized by layerwise offloading apply a separate CUDA stream (`copy_stream`) to overlap weight transfer with computation, and retain flattened tensors in pinned CPU memory for block parameters re-materialization. Encoders, VAE, and non-block DiT modules (embeddings, norms) always stay on GPU.
+As each block completes, the next block is prefetched to GPU while the current block is freed. The pre and forward hooks utilized by layerwise offloading apply a separate CUDA stream (`copy_stream`) to overlap weight transfer with computation, and retain flattened tensors in pinned CPU memory for block parameters re-materialization. Component placement is selected with `--layerwise-offload-components`. DiT non-block modules remain resident; model-declared encoders can stream their own blocks, and model-declared encoders or VAEs can be staged only for their pipeline phase.
 
 **Execution Flow:**
 
@@ -141,6 +141,13 @@ m = Omni(model="Wan-AI/Wan2.2-T2V-A14B-Diffusers", enable_layerwise_offload=True
 
 # Or image-to-video
 m = Omni(model="Wan-AI/Wan2.2-I2V-A14B-Diffusers", enable_layerwise_offload=True)
+
+# Component-selective placement
+m = Omni(
+    model="/path/to/model",
+    enable_layerwise_offload=True,
+    layerwise_offload_components=["text_encoder"],
+)
 ```
 
 **CLI:**
@@ -150,6 +157,23 @@ vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --enable-layerwise-offload
 
 # Or image-to-video
 vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni --enable-layerwise-offload
+```
+
+Use `--layerwise-offload-components` to select `dit`, `text_encoder`, and/or
+`vae`. Omitting the flag selects all three for backward-compatible,
+model-aware placement. Components without a declared staged lifecycle remain
+resident.
+
+```bash
+# Stream only a model-declared encoder; keep DiT and VAE resident
+vllm serve /path/to/model --omni \
+  --enable-layerwise-offload \
+  --layerwise-offload-components text_encoder
+
+# Stream DiT and encoder blocks; keep VAE resident
+vllm serve /path/to/model --omni \
+  --enable-layerwise-offload \
+  --layerwise-offload-components dit,text_encoder
 ```
 
 ### To Support a Model
@@ -243,6 +267,7 @@ from vllm_omni import Omni
 m = Omni(
     model="/path/to/model",
     enable_distributed_layerwise_offload=True,
+    layerwise_offload_components=["dit", "text_encoder", "vae"],
     dlo_use_allgather=True,  # default
 )
 ```
@@ -252,6 +277,7 @@ m = Omni(
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--enable-distributed-layerwise-offload` | Enable DLO | `false` |
+| `--layerwise-offload-components LIST` | Comma-separated `dit,text_encoder,vae`; DLO requires `dit` | all three |
 | `--data-parallel-size N` | Number of DP ranks; DLO weight-sharding group when AllGather is enabled | `1` |
 | `--dlo-use-allgather` | Shard + AllGather (saves CPU, requires concurrent requests) | `true` |
 | `--dlo-no-use-allgather` | Use standard-loader rank-local weights; no DLO sharding or AllGather | `false` |
@@ -293,6 +319,33 @@ class MyPipeline(nn.Module):
 When not declared, the offloader falls back to `_layerwise_offload_blocks_attrs`
 and heuristic attribute search.  This is backward-compatible — existing models
 work without any changes.
+
+For generic encoder blockwise offload, declare rank-local block stacks and the
+component lifecycle in the plan:
+
+```python
+class MyEncoder(nn.Module):
+    def load_to_device(self) -> None:
+        ...  # Load only non-block encoder state when hooks are active
+
+    def offload_to_cpu(self) -> None:
+        ...  # Release block windows and non-block encoder state
+
+class MyPipeline(nn.Module):
+    _offload_plan = OffloadPlan(
+        encoder_block_attrs={
+            "text_encoder": ("vision.blocks", "text_model.layers"),
+        },
+        on_demand_component_paths=frozenset({"text_encoder", "vae"}),
+    )
+```
+
+Encoder blocks always use rank-local `LayerwiseOffloadHook` instances. They do
+not join the DiT DLO AllGather group, so existing encoder TP shards remain
+intact. `on_demand_component_paths` marks components that the pipeline loads
+only around encode/decode. For distributed layerwise offload, `dit` must stay
+selected because the backend's collective schedule is defined by DiT blocks;
+use ordinary `--enable-layerwise-offload` for encoder-only staging.
 
 ### DP Multi-concurrency
 
