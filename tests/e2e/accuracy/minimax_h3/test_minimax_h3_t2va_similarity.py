@@ -30,6 +30,9 @@ MODEL_REPO_ID = "MiniMaxAI/MiniMax-H3"
 # The previously pinned revision was removed from the Hugging Face repository.
 MODEL_REVISION = "main"
 MODEL_ENV_VAR = "VLLM_TEST_MINIMAX_H3_FL2VA_MODEL"
+MODELOPT_MODEL_REPO_ID = "feizhai123/MiniMax-H3-ModelOpt-Mixed9-Dynamic-FP8"
+MODELOPT_MODEL_REVISION = "80a8efc5bb9473f12ec1f0e5a1b20be5c7765fe7"
+MODELOPT_MODEL_ENV_VAR = "VLLM_TEST_MINIMAX_H3_MODELOPT_FP8_MODEL"
 # Keep the official asset link visible in the test report. Hugging Face's
 # ``blob`` URL is an HTML page, so resolve it to the raw asset for download.
 REFERENCE_VIDEO_URL = "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/assets/t2va.mp4"
@@ -52,6 +55,8 @@ DURATION_SECONDS = 10.0
 SEED = 0
 SSIM_THRESHOLD = 0.82
 PSNR_THRESHOLD = 20.0
+MODELOPT_FP8_SSIM_THRESHOLD = 0.72
+MODELOPT_FP8_PSNR_THRESHOLD = 20.0
 REQUEST_TIMEOUT_SECONDS = 60 * 60
 
 
@@ -66,6 +71,49 @@ def _model_name() -> str:
         allow_patterns=["FL2VA/**"],
     )
     return str(Path(snapshot_root) / "FL2VA")
+
+
+def _modelopt_fp8_model_name(output_dir: Path) -> str:
+    configured = os.environ.get(MODELOPT_MODEL_ENV_VAR)
+    if configured:
+        model_root = Path(configured)
+    else:
+        model_root = Path(
+            snapshot_download(
+                repo_id=MODELOPT_MODEL_REPO_ID,
+                revision=MODELOPT_MODEL_REVISION,
+                allow_patterns=[
+                    "audio_vae/**",
+                    "model_index.json",
+                    "processor/**",
+                    "text_encoder/**",
+                    "tokenizer/**",
+                    "transformer/**",
+                    "video_vae/**",
+                ],
+            )
+        )
+
+    fl2va_path = model_root
+    if model_root.name != "FL2VA":
+        if not (model_root / "model_index.json").is_file():
+            raise FileNotFoundError(f"MiniMax H3 ModelOpt FL2VA model_index.json not found under {model_root}")
+
+        # This repository stores FL2VA at its root. Expose it through the
+        # standard partition directory expected by the modular H3 pipeline.
+        model_view = output_dir / "model_view"
+        model_view.mkdir()
+        fl2va_path = model_view / "FL2VA"
+        fl2va_path.symlink_to(model_root.resolve(), target_is_directory=True)
+
+    for component in ("transformer", "text_encoder"):
+        config = json.loads((fl2va_path / component / "config.json").read_text(encoding="utf-8"))
+        quant_config = config.get("quantization_config") or {}
+        if quant_config.get("quant_method") != "modelopt" or not str(quant_config.get("quant_algo", "")).startswith(
+            "FP8"
+        ):
+            raise ValueError(f"MiniMax H3 {component} is not a serialized ModelOpt FP8 checkpoint")
+    return str(fl2va_path)
 
 
 def _server_args() -> list[str]:
@@ -139,16 +187,15 @@ def _probe_audio(path: Path) -> dict[str, str | int]:
     }
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=4)
-def test_minimax_h3_t2va_matches_official_reference(
-    accuracy_artifact_root: Path,
+def _run_t2va_accuracy(
+    *,
+    model: str,
+    output_dir: Path,
+    label: str,
+    ssim_threshold: float,
+    psnr_threshold: float,
+    server_args: list[str],
 ) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("MiniMax H3 T2VA accuracy test requires CUDA.")
-
-    probe_binary("ffmpeg")
-    probe_binary("ffprobe")
-    output_dir = reset_artifact_dir(accuracy_artifact_root / "minimax_h3_t2va")
     reference_path = _download_reference_video(output_dir)
     generated_path = output_dir / "vllm_omni.mp4"
 
@@ -177,8 +224,8 @@ def test_minimax_h3_t2va_matches_official_reference(
     }
 
     with OmniServer(
-        _model_name(),
-        _server_args(),
+        model,
+        server_args,
         env_dict=server_env,
         use_omni=True,
     ) as server:
@@ -208,9 +255,49 @@ def test_minimax_h3_t2va_matches_official_reference(
     assert _probe_audio(generated_path) == expected_audio
 
     assert_video_similarity_metrics(
-        label="minimax_h3_t2va_official_reference",
+        label=label,
         online_path=generated_path,
         offline_path=reference_path,
+        ssim_threshold=ssim_threshold,
+        psnr_threshold=psnr_threshold,
+    )
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=4)
+def test_minimax_h3_t2va_matches_official_reference(
+    accuracy_artifact_root: Path,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("MiniMax H3 T2VA accuracy test requires CUDA.")
+
+    probe_binary("ffmpeg")
+    probe_binary("ffprobe")
+    output_dir = reset_artifact_dir(accuracy_artifact_root / "minimax_h3_t2va")
+    _run_t2va_accuracy(
+        model=_model_name(),
+        output_dir=output_dir,
+        label="minimax_h3_t2va_official_reference",
         ssim_threshold=SSIM_THRESHOLD,
         psnr_threshold=PSNR_THRESHOLD,
+        server_args=_server_args(),
+    )
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=4)
+def test_minimax_h3_modelopt_fp8_t2va_matches_official_reference(
+    accuracy_artifact_root: Path,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("MiniMax H3 ModelOpt FP8 T2VA accuracy test requires CUDA.")
+
+    probe_binary("ffmpeg")
+    probe_binary("ffprobe")
+    output_dir = reset_artifact_dir(accuracy_artifact_root / "minimax_h3_modelopt_fp8_t2va")
+    _run_t2va_accuracy(
+        model=_modelopt_fp8_model_name(output_dir),
+        output_dir=output_dir,
+        label="minimax_h3_modelopt_fp8_t2va_official_reference",
+        ssim_threshold=MODELOPT_FP8_SSIM_THRESHOLD,
+        psnr_threshold=MODELOPT_FP8_PSNR_THRESHOLD,
+        server_args=[*_server_args(), "--enforce-eager", "--force-cutlass-fp8"],
     )
