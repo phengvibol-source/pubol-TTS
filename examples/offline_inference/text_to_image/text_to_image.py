@@ -52,6 +52,7 @@ def parse_json_object(value: str, flag_name: str = "argument") -> dict[str, Any]
 
 
 parse_profiler_config = functools.partial(parse_json_object, flag_name="--profiler-config")
+parse_cache_config = functools.partial(parse_json_object, flag_name="--cache-config")
 
 
 def parse_args() -> argparse.Namespace:
@@ -129,6 +130,15 @@ def parse_args() -> argparse.Namespace:
             "Cache backend to use for acceleration. "
             "Options: 'cache_dit' (DBCache + SCM + TaylorSeer), 'tea_cache' (Timestep Embedding Aware Cache). "
             "Default: None (no cache acceleration)."
+        ),
+    )
+    parser.add_argument(
+        "--cache-config",
+        type=parse_cache_config,
+        default=None,
+        help=(
+            "JSON object of cache configuration values that override the example defaults. "
+            "Example: '{\"rel_l1_thresh\": 0.1}'."
         ),
     )
     parser.add_argument(
@@ -385,6 +395,9 @@ def main():
             # Note: coefficients will use model-specific defaults based on model_type
             #       (e.g., QwenImagePipeline or FluxPipeline)
         }
+
+    if args.cache_config is not None:
+        cache_config = {**(cache_config or {}), **args.cache_config}
 
     profiler_enabled = args.profiler_config is not None
 
