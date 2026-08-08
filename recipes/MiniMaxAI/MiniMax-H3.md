@@ -87,62 +87,11 @@ same time on a host sized for this minimum.
 The consumer-GPU profiles below are HBM budgets only. They still require the
 host-RAM budget above.
 
-### Choose an offload policy by deployment situation
+### Single GPU: accuracy and memory first
 
-The three components execute at different frequencies: the text encoder runs
-once while building conditioning, DiT blocks run at every denoising step, and
-the VAEs run only during input encoding or final decode. Choose placement from
-the bottleneck observed on the target request instead of automatically
-streaming every component.
-
-| Deployment situation | Strategy and component list | Kept resident | Expected trade-off |
-|---|---|---|---|
-| Complete pipeline fits; lowest latency | No offload | DiT, encoder, VAEs | Highest HBM, no weight-transfer overhead |
-| One GPU (for example a 96 GiB capacity target) misses mainly at encoder peak | Ordinary layerwise: `text_encoder` | DiT and VAEs | Removes the large Qwen peak without adding DiT transfers to every denoise step |
-| One GPU needs the lowest practical HBM | Ordinary layerwise: `dit,text_encoder,vae` | DiT non-block modules only | Largest capacity gain, highest PCIe/NVLink transfer cost |
-| TP1 multi-GPU and host RAM per worker is the constraint | DLO+AllGather: `dit,text_encoder,vae` | DiT non-block modules only | Host DiT shards are divided across the DLO group; requires synchronized ranks |
-| TP, HSDP, independent request waves, or online FP8 | DLO + `--dlo-no-use-allgather`: `dit,text_encoder,vae` | Optional resident DiT prefix | Preserves standard-loader tensor layout and avoids the DLO weight collective; host shards are not divided by DLO |
-| Encode/decode latency matters and HBM can hold encoder plus VAEs | DLO: `dit` | Encoder and VAEs | Saves DiT residency while avoiding conditioning/decode transfers |
-| Keep final decode fast | DLO: `dit,text_encoder` | VAEs | Saves encoder and DiT memory; decode starts without a VAE H2D transfer |
-| Keep prompt/reference encoding fast | DLO: `dit,vae` | Text encoder | Useful for repeated prompt/reference-heavy requests when encoder HBM fits |
-
-Omitting `--layerwise-offload-components` selects all three supported
-components. DLO always requires `dit`; use ordinary
-`--enable-layerwise-offload` for encoder-only or VAE-only placement. H3
-declares a block or stage lifecycle for each selectable component; an invalid
-declared path fails startup instead of silently keeping that component
-resident. Other models without a component lifecycle keep that component
-resident for backward compatibility.
-
-The 96 GiB row is a decision rule, not a memory guarantee. Resolution, frame
-count, attention backend, VAE tiling, quantization, and allocator fragmentation
-all affect peak HBM. Start with `text_encoder`, measure a real target request,
-and add `vae` or `dit` only if the observed peak still does not fit.
-
-Reproduce the same downstream decisions with the checked-in validation script:
-
-```bash
-SCRIPT=examples/offline_inference/minimax_h3/dlo_dp2_lifecycle.py
-python "${SCRIPT}" --model /path/to/FL2VA --mode resident-single --runs 2
-python "${SCRIPT}" --model /path/to/FL2VA --mode layerwise-single \
-  --components text_encoder --runs 2
-python "${SCRIPT}" --model /path/to/FL2VA --mode dlo-dp2 \
-  --components dit,text_encoder,vae --runs 2
-python "${SCRIPT}" --model /path/to/FL2VA --mode dlo-tp2 \
-  --components dit,text_encoder,vae --quantization fp8 --runs 2
-```
-
-The script validates the failure/recovery path for DP2, exact media shapes and
-rates, per-run output hashes, sampled peak HBM, and worker cleanup. Its default
-two denoising steps make it a placement/lifecycle test; raise `--steps` for a
-quality or production-latency study.
-
-### Single GPU: blockwise capacity path
-
-Use ordinary layerwise offload when one GPU cannot keep the Qwen3-VL encoder
-and DiT resident together. The component list below streams the active DiT,
-the Qwen vision blocks, and the first 50 Qwen text layers. Encoder blocks stay
-rank-local; the video/audio VAEs are staged only around encode/decode.
+The single-GPU configuration uses model-level CPU offload.
+This matches the accuracy-qualified reference path and prevents the Qwen3-VL
+encoder and DiT from being resident on the GPU at the same time.
 
 ```bash
 export MODEL=MiniMaxAI/MiniMax-H3
@@ -150,37 +99,20 @@ export PORT=8091
 
 CUDA_VISIBLE_DEVICES=0 \
 VLLM_WORKER_MULTIPROC_METHOD=spawn \
-VLLM_OMNI_VIDEO_SYNC_TIMEOUT=14400 \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=1800 \
 vllm serve "${MODEL}" \
   --omni \
   --host 0.0.0.0 \
   --port "${PORT}" \
   --trust-remote-code \
-  --task-type fl2va \
   --num-gpus 1 \
-  --enable-layerwise-offload \
-  --layerwise-offload-components dit,text_encoder,vae \
-  --enforce-eager \
+  --enable-cpu-offload \
   --diffusion-attention-backend FLASH_ATTN
 ```
 
-This is a capacity profile, not a latency profile: every denoising step streams
-DiT blocks over the host link, while encoder blocks are streamed only during
-the short conditioning phase. It requires host memory for the complete
-checkpoint plus pinned transfer buffers. Re-measure peak HBM on the target
-shape; this command does not claim a particular GPU model as validated.
-
-A one-B300 correctness smoke selected only `text_encoder` (keeping the DiT and
-VAEs resident) and completed a 384x672, 5-second T2VA request with two denoise
-steps. It installed 77 encoder hooks across the vision and text stacks, used a
-77,728 MiB worker peak, and measured 2.803 seconds encode, 2.706 seconds
-denoise, and 4.503 seconds decode. These reduced-step numbers validate the
-execution path; they are not a quality or production-latency benchmark.
-
-To keep the older whole-component behavior, replace the two layerwise flags
-with `--enable-cpu-offload`. Model-level offload swaps the complete encoder and
-DiT and therefore has a higher encode-phase peak than encoder blockwise
-offload.
+Use a GPU with enough memory for the active H3 component and enough system RAM
+for both offloaded DiTs plus the shared components. Model-level offload keeps
+the two DiTs mutually exclusive on GPU, but adds PCIe/NVLink transfer latency.
 
 ### Two 24/32 GB GPUs: TP2 distributed layerwise offload
 
@@ -213,7 +145,6 @@ vllm serve "${MODEL}" \
   --vae-parallel-mode tile \
   --vae-use-tiling \
   --enable-distributed-layerwise-offload \
-  --layerwise-offload-components dit,text_encoder,vae \
   --dlo-no-use-allgather \
   --dlo-resident-layers 20 \
   --enforce-eager \
@@ -451,21 +382,10 @@ For example, keep the first main block's attention projections in BF16 with:
   '{"transformer":{"method":"fp8","ignored_layers":["blocks.0.attn.qkv_proj","blocks.0.attn.out_proj"]}}'
 ```
 
-The structured option replaces `--quantization fp8`. H3 preserves the physical
-stride of online-FP8 weights across ordinary layerwise offload and the
-rank-local DLO path. For TP, independent DP requests, or global FP8, combine
-FP8 with DLO without AllGather:
-
-```bash
---quantization fp8 \
---enable-distributed-layerwise-offload \
---layerwise-offload-components dit,text_encoder,vae \
---dlo-no-use-allgather
-```
-
-DLO+AllGather rejects online quantization because that path reconstructs mmap
-weight shards before device-side online quantization. Use the rank-local form
-above, or use resident FP8 when the complete pipeline fits.
+The structured option replaces `--quantization fp8`. Online FP8 is currently
+incompatible with H3 layerwise offload because the offload path produces a
+weight stride rejected by the Cutlass FP8 kernel. Use resident FP8 with tensor
+parallelism and VAE tiling instead.
 
 ## HTTP API examples
 
@@ -738,8 +658,7 @@ reduction.
 - H3 currently executes one generation request per diffusion batch.
 - The first regional-compile request is a warmup and should not be included in
   steady-state performance measurements.
-- Online FP8 supports ordinary layerwise offload and DLO with
-  `--dlo-no-use-allgather`; DLO+AllGather remains unsupported.
+- Online FP8 is not compatible with layerwise offload.
 - Image+audio Ref2VA accepts exactly one image and one audio reference.
 - Video Ref2VA accepts one or more video files, but not an additional standalone
   audio reference.

@@ -28,19 +28,9 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.platforms import current_omni_platform
 
-from .base import (
-    TEXT_ENCODER_COMPONENT,
-    VAE_COMPONENT,
-    OffloadBackend,
-    OffloadConfig,
-)
+from .base import TEXT_ENCODER_COMPONENT, VAE_COMPONENT, OffloadBackend, OffloadConfig
 from .block_discovery import get_blocks_from_dit
-from .layerwise_backend import (
-    _flatten_for_offload,
-    _restore_from_offload,
-    disable_plan_encoder_layerwise_offload,
-    enable_plan_encoder_layerwise_offload,
-)
+from .layerwise_backend import _flatten_for_offload, _restore_from_offload
 from .module_collector import ModuleDiscovery
 from .offload_plan import OffloadPlan, get_offload_plan, supports_mmap_loading
 from .tensor_utils import (
@@ -380,10 +370,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # Re-point using cached metadata (avoids per-layer dict lookups).
         for target, dtype, offset, numel, shape, stride in self._cached_repoint[slot]:
             flat_storage = gpu_weights[dtype][offset : offset + numel]
-            set_tensor_storage(
-                target,
-                _restore_from_offload(flat_storage, shape, stride),
-            )
+            set_tensor_storage(target, _restore_from_offload(flat_storage, shape, stride))
 
     def get_weights(self, slot: int) -> dict[torch.dtype, torch.Tensor] | None:
         """Wait for AllGather completion and return full weights for the slot.
@@ -644,7 +631,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._all_hook_groups: list[list[DistributedLayerwiseOffloadHook]] = []
         self._resident_blocks: list[nn.Module] = []
         self._resident_layer_group: PinnedResidentLayerGroup | None = None
-        self._encoder_modules: list[nn.Module] = []
 
     def load_resident_layers(self) -> None:
         """Load the model-declared leading blocks for the denoise stage."""
@@ -1140,14 +1126,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             coord.ranks,
         )
 
-    def _register_on_demand_hook(
-        self,
-        module: nn.Module,
-        label: str,
-        *,
-        stage_on_demand: bool = False,
-        blockwise: bool = False,
-    ) -> None:
+    def _register_on_demand_hook(self, module: nn.Module, label: str, *, stage_on_demand: bool = False) -> None:
         """Prepare a pipeline-managed stage component or keep it resident.
 
         Components that expose an explicit stage lifecycle are initially
@@ -1156,39 +1135,62 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         generic post-forward hook can disrupt the DiT prefetch streams.
         """
         offload_to_cpu = getattr(module, "offload_to_cpu", None)
-        if stage_on_demand:
-            if not callable(offload_to_cpu):
-                raise ValueError(f"Component {label!r} requires offload_to_cpu() for staged offload")
+        if stage_on_demand and callable(offload_to_cpu):
             offload_to_cpu()
             logger.info("Prepared %s (%s) for pipeline-managed staged offload", label, module.__class__.__name__)
-            return
-        if blockwise:
-            load_to_device = getattr(module, "load_to_device", None)
-            if not callable(load_to_device):
-                raise ValueError(f"Encoder {label!r} requires load_to_device() for blockwise offload")
-            load_to_device()
             return
         module.to(self.device)
         logger.info("Moved %s (%s) to GPU (resident)", label, module.__class__.__name__)
 
-    def _try_layerwise_offload_encoder(
-        self,
-        module: nn.Module,
-        name: str,
-        plan: OffloadPlan | None,
-    ) -> bool:
+    def _try_layerwise_offload_encoder(self, module: nn.Module, name: str, plan: OffloadPlan | None) -> bool:
         """Stream plan-declared encoder blocks on each rank without AllGather."""
-        enabled = enable_plan_encoder_layerwise_offload(
-            module,
+        if plan is None or name not in plan.encoder_block_attrs:
+            return False
+        if getattr(module, "_omni_layerwise_enabled", False):
+            return True
+
+        from operator import attrgetter
+
+        from vllm_omni.diffusion.offloader.layerwise_backend import apply_block_hook
+
+        hooks = []
+        block_groups = []
+        copy_stream = current_omni_platform.Stream()
+        for block_path in plan.encoder_block_attrs[name]:
+            try:
+                blocks = attrgetter(block_path)(module)
+            except AttributeError:
+                logger.warning("Encoder offload path %s.%s was not found", name, block_path)
+                continue
+            if not isinstance(blocks, nn.ModuleList) or len(blocks) <= 1:
+                logger.warning("Encoder offload path %s.%s is not a streamable block list", name, block_path)
+                continue
+            group_hooks = [
+                apply_block_hook(blocks[-1], blocks[0], self.device, copy_stream, self.config.pin_cpu_memory)
+            ]
+            group_hooks.extend(
+                apply_block_hook(block, blocks[index + 1], self.device, copy_stream, self.config.pin_cpu_memory)
+                for index, block in enumerate(blocks[:-1])
+            )
+            for index, hook in enumerate(group_hooks):
+                hook._prev_hook = group_hooks[index - 1]
+            hooks.extend(group_hooks)
+            block_groups.append(blocks)
+
+        if not hooks:
+            return False
+        # The component lifecycle uses these generic attributes to keep only
+        # non-block encoder state resident during the encode phase.
+        module._omni_layerwise_hooks = hooks
+        module._omni_layerwise_block_groups = block_groups
+        module._omni_layerwise_enabled = True
+        logger.info(
+            "Enabled rank-local layerwise offload for encoder %s (%d blocks across %d stacks)",
             name,
-            plan,
-            device=self.device,
-            stream=self.copy_stream,
-            pin_memory=self.config.pin_cpu_memory,
+            sum(len(blocks) for blocks in block_groups),
+            len(block_groups),
         )
-        if enabled and module not in self._encoder_modules:
-            self._encoder_modules.append(module)
-        return enabled
+        return True
 
     def _try_layerwise_offload_submodule(self, module: nn.Module, name: str, plan: OffloadPlan | None = None) -> bool:
         """Try to apply layerwise offload to a large submodule's blocks.
@@ -1429,31 +1431,23 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             else:
                 logger.info("Weights loaded via regular loader — skipping mmap (model does not support mmap)")
 
-        # Stage selected encoders/VAEs on demand; unselected components remain
-        # resident. Planned encoder block stacks use rank-local hooks so their
-        # TP layout never enters the DiT AllGather group.
-        try:
-            for enc, enc_name in zip(modules.encoders, modules.encoder_names):
-                selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
-                blockwise = bool(selected and self._try_layerwise_offload_encoder(enc, enc_name, plan))
-                self._register_on_demand_hook(
-                    enc,
-                    enc_name,
-                    blockwise=blockwise,
-                    stage_on_demand=bool(selected and plan is not None and enc_name in plan.on_demand_component_paths),
-                )
-            for vae, vae_name in zip(modules.vaes, modules.vae_names):
-                selected = self.config.offloads(VAE_COMPONENT)
-                self._register_on_demand_hook(
-                    vae,
-                    vae_name,
-                    stage_on_demand=bool(selected and plan is not None and vae_name in plan.on_demand_component_paths),
-                )
-        except Exception:
-            for module in self._encoder_modules:
-                disable_plan_encoder_layerwise_offload(module)
-            self._encoder_modules.clear()
-            raise
+        # Stage selected encoders/VAEs; keep unselected components resident.
+        for enc, enc_name in zip(modules.encoders, modules.encoder_names):
+            selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
+            if selected:
+                self._try_layerwise_offload_encoder(enc, enc_name, plan)
+            self._register_on_demand_hook(
+                enc,
+                enc_name,
+                stage_on_demand=bool(selected and plan is not None and enc_name in plan.on_demand_component_paths),
+            )
+        for vae, vae_name in zip(modules.vaes, modules.vae_names):
+            selected = self.config.offloads(VAE_COMPONENT)
+            self._register_on_demand_hook(
+                vae,
+                vae_name,
+                stage_on_demand=bool(selected and plan is not None and vae_name in plan.on_demand_component_paths),
+            )
 
         # Move resident modules to GPU (small modules needed every forward)
         for name, module in zip(modules.resident_names, modules.resident_modules):
@@ -1689,10 +1683,6 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         for blocks in self._blocks:
             for block in blocks:
                 remove_distributed_block_hook(block)
-
-        for module in self._encoder_modules:
-            disable_plan_encoder_layerwise_offload(module)
-        self._encoder_modules.clear()
 
         for h in getattr(self, "_on_demand_handles", []):
             h.remove()
