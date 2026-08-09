@@ -23,31 +23,9 @@ from .base import (
 )
 from .module_collector import ModuleDiscovery
 from .offload_plan import OffloadPlan, get_offload_plan
+from .tensor_utils import flatten_for_offload, restore_from_offload
 
 logger = init_logger(__name__)
-
-
-def _flatten_for_offload(tensor: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...] | None]:
-    """Flatten dense tensors in storage order so packed strides survive offload."""
-    shape = tuple(tensor.shape)
-    stride = tuple(tensor.stride())
-    expected_stride = 1
-    for size, dim_stride in sorted(zip(shape, stride), key=lambda item: item[1]):
-        if size > 1:
-            if dim_stride != expected_stride:
-                return tensor.flatten(), None
-            expected_stride *= size
-    if expected_stride != tensor.numel():
-        return tensor.flatten(), None
-    return tensor.as_strided((tensor.numel(),), (1,), tensor.storage_offset()), stride
-
-
-def _restore_from_offload(
-    flat_storage: torch.Tensor,
-    shape: torch.Size | tuple[int, ...],
-    stride: tuple[int, ...] | None,
-) -> torch.Tensor:
-    return flat_storage.view(shape) if stride is None else flat_storage.as_strided(shape, stride)
 
 
 class LayerwiseOffloadHook(ModelHook):
@@ -177,7 +155,7 @@ class LayerwiseOffloadHook(ModelHook):
             current_offset = 0
             for name, original_tensor, local_tensor in weights_with_local:
                 numel = local_tensor.numel()
-                storage_order, original_stride = _flatten_for_offload(local_tensor)
+                storage_order, original_stride = flatten_for_offload(local_tensor)
                 cpu_tensor[current_offset : current_offset + numel].copy_(storage_order)
                 if dtype not in dtype_metadata:
                     dtype_metadata[dtype] = []
@@ -243,7 +221,7 @@ class LayerwiseOffloadHook(ModelHook):
 
                 LayerwiseOffloadHook._set_tensor_storage(
                     target_param_or_buf,
-                    _restore_from_offload(
+                    restore_from_offload(
                         gpu_weight[metadata["offset"] : metadata["offset"] + metadata["numel"]],
                         metadata["shape"],
                         metadata["stride"],
@@ -403,20 +381,14 @@ class LayerWiseOffloadBackend(OffloadBackend):
         blockwise: bool,
         stage_on_demand: bool,
     ) -> None:
-        load_to_device = getattr(module, "load_to_device", None)
         offload_to_cpu = getattr(module, "offload_to_cpu", None)
-        if blockwise and not (callable(load_to_device) and callable(offload_to_cpu)):
-            raise ValueError(
-                f"Encoder {name!r} declares blockwise offload paths but must "
-                "implement load_to_device() and offload_to_cpu()"
-            )
         if selected and stage_on_demand and callable(offload_to_cpu):
             offload_to_cpu()
             self._staged_components.append(module)
             logger.info("Prepared %s for pipeline-managed staged offload", name)
             return
         if blockwise:
-            load_to_device()
+            module.load_to_device()
             return
         module.to(self.device)
 
@@ -471,6 +443,12 @@ class LayerWiseOffloadBackend(OffloadBackend):
                 logger.debug("Failed to move resident module %s to GPU: %s", name, exc)
 
         if not self.config.offloads(DIT_COMPONENT):
+            if not self._encoder_modules and not self._staged_components:
+                raise ValueError(
+                    "None of the selected layerwise offload components can be streamed by this model. "
+                    "Encoder-only offload requires an OffloadPlan with encoder_block_attrs or an "
+                    "on-demand component lifecycle."
+                )
             for dit_module in modules.dits:
                 dit_module.to(self.device)
             self.enabled = bool(self._encoder_modules or self._staged_components)

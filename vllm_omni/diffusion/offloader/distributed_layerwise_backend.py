@@ -30,15 +30,16 @@ from vllm_omni.platforms import current_omni_platform
 
 from .base import TEXT_ENCODER_COMPONENT, VAE_COMPONENT, OffloadBackend, OffloadConfig
 from .block_discovery import get_blocks_from_dit
-from .layerwise_backend import _flatten_for_offload, _restore_from_offload
 from .module_collector import ModuleDiscovery
 from .offload_plan import OffloadPlan, get_offload_plan, supports_mmap_loading
 from .tensor_utils import (
     dtype_size as _dtype_size,
 )
 from .tensor_utils import (
+    flatten_for_offload,
     is_materialized_tensor,
     make_offload_placeholder,
+    restore_from_offload,
     set_tensor_storage,
 )
 
@@ -245,7 +246,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
             current_offset = 0
             for name, original_tensor, local_tensor in weights_with_local:
                 numel = local_tensor.numel()
-                storage_order, original_stride = _flatten_for_offload(local_tensor)
+                storage_order, original_stride = flatten_for_offload(local_tensor)
                 if dtype not in dtype_metadata:
                     dtype_metadata[dtype] = []
                 # Offsets remain relative to the FULL flattened buffer
@@ -370,7 +371,7 @@ class DistributedLayerwiseOffloadHook(ModelHook):
         # Re-point using cached metadata (avoids per-layer dict lookups).
         for target, dtype, offset, numel, shape, stride in self._cached_repoint[slot]:
             flat_storage = gpu_weights[dtype][offset : offset + numel]
-            set_tensor_storage(target, _restore_from_offload(flat_storage, shape, stride))
+            set_tensor_storage(target, restore_from_offload(flat_storage, shape, stride))
 
     def get_weights(self, slot: int) -> dict[torch.dtype, torch.Tensor] | None:
         """Wait for AllGather completion and return full weights for the slot.
@@ -578,7 +579,11 @@ class PinnedResidentLayerGroup:
                 for meta in metas:
                     set_tensor_storage(
                         targets[meta["name"]],
-                        gpu_buffer[meta["offset"] : meta["offset"] + meta["numel"]].view(meta["shape"]),
+                        restore_from_offload(
+                            gpu_buffer[meta["offset"] : meta["offset"] + meta["numel"]],
+                            meta["shape"],
+                            meta["stride"],
+                        ),
                     )
 
         current_omni_platform.current_stream().wait_event(ready)

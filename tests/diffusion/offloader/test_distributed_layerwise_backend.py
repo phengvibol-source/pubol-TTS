@@ -386,6 +386,23 @@ class TestPinnedResidentLayerGroup:
 
         group.offload()
 
+    def test_load_preserves_packed_parameter_stride(self, patched_offload_runtime):
+        block = nn.Module()
+        expected = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+        block.weight = nn.Parameter(expected.clone(memory_format=torch.preserve_format))
+        group = PinnedResidentLayerGroup(
+            [block],
+            device=torch.device("cpu"),
+            copy_stream=DummyStream(),
+            pin_memory=False,
+        )
+
+        group.load()
+
+        assert block.weight.stride() == expected.stride() == (1, 4)
+        assert torch.equal(block.weight, expected)
+        group.offload()
+
     def test_mmap_loader_attrs_survive_to_empty_parameter_replacement(self):
         module = nn.Linear(2, 2, bias=False)
 
