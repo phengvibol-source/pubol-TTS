@@ -30,6 +30,7 @@ from vllm_omni.platforms import current_omni_platform
 
 from .base import TEXT_ENCODER_COMPONENT, VAE_COMPONENT, OffloadBackend, OffloadConfig
 from .block_discovery import get_blocks_from_dit
+from .layerwise_backend import disable_plan_encoder_layerwise_offload
 from .module_collector import ModuleDiscovery
 from .offload_plan import OffloadPlan, get_offload_plan, supports_mmap_loading
 from .tensor_utils import (
@@ -636,6 +637,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         self._all_hook_groups: list[list[DistributedLayerwiseOffloadHook]] = []
         self._resident_blocks: list[nn.Module] = []
         self._resident_layer_group: PinnedResidentLayerGroup | None = None
+        self._encoder_modules: list[nn.Module] = []
 
     def load_resident_layers(self) -> None:
         """Load the model-declared leading blocks for the denoise stage."""
@@ -1387,6 +1389,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         self._on_demand_shard_infos: list[dict] = []
         self._on_demand_handles: list[Any] = []
+        self._encoder_modules.clear()
 
         # Initialize DP group (if not already done by early init)
         if self.dp_group is None and self.dp_size > 1:
@@ -1439,8 +1442,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         # Stage selected encoders/VAEs; keep unselected components resident.
         for enc, enc_name in zip(modules.encoders, modules.encoder_names):
             selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
-            if selected:
-                self._try_layerwise_offload_encoder(enc, enc_name, plan)
+            if selected and self._try_layerwise_offload_encoder(enc, enc_name, plan):
+                self._encoder_modules.append(enc)
             self._register_on_demand_hook(
                 enc,
                 enc_name,
@@ -1684,6 +1687,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
     def disable(self) -> None:
         if not self.enabled:
             return
+
+        for encoder in self._encoder_modules:
+            disable_plan_encoder_layerwise_offload(encoder)
+        self._encoder_modules.clear()
 
         for blocks in self._blocks:
             for block in blocks:

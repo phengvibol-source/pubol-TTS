@@ -1205,7 +1205,8 @@ class MiniMaxH3Pipeline(
         rows = None
         lengths = torch.zeros(len(audios), dtype=torch.long, device=self.device)
         if rank == 0:
-            encoded = [self.audio_vae.encode_waveform(*audio) for audio in audios]
+            with self._component_on_device(self.audio_vae):
+                encoded = [self.audio_vae.encode_waveform(*audio) for audio in audios]
             rows = torch.cat([item[0] for item in encoded])
             lengths = torch.tensor(
                 [int(item[1]) for item in encoded],
