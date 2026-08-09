@@ -115,7 +115,13 @@ works for these models too -- each component declares its own block container vi
 
 Layerwise offloading keeps only one transformer block on GPU at a time.
 
-As each block completes, the next block is prefetched to GPU while the current block is freed. The pre and forward hooks utilized by layerwise offloading apply a separate CUDA stream (`copy_stream`) to overlap weight transfer with computation, and retain flattened tensors in pinned CPU memory for block parameters re-materialization. Encoders, VAE, and non-block DiT modules (embeddings, norms) always stay on GPU.
+As each block completes, the next block is prefetched to GPU while the current
+block is freed. The pre and forward hooks use a separate CUDA stream
+(`copy_stream`) to overlap weight transfer with computation, and retain
+flattened tensors in pinned CPU memory for block parameter re-materialization.
+By default, supported DiT, text-encoder, and VAE components are selected for
+offload. Components without a model-declared streaming or staging lifecycle
+remain resident for safety.
 
 **Execution Flow:**
 
@@ -150,6 +156,65 @@ vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --enable-layerwise-offload
 
 # Or image-to-video
 vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni --enable-layerwise-offload
+```
+
+### Choosing which components to offload
+
+Use `--layerwise-offload-components` with a comma-separated subset of
+`dit,text_encoder,vae`. Omitting the option selects all three. The selector is
+valid only with `--enable-layerwise-offload` or
+`--enable-distributed-layerwise-offload`.
+
+| Component | Placement when selected | Placement when omitted |
+|-----------|-------------------------|------------------------|
+| `dit` | Streams model-declared DiT block lists. Distributed layerwise offload requires this component. | DiT remains resident. |
+| `text_encoder` | Streams plan-declared encoder block lists with rank-local layerwise hooks, or stages a plan-declared on-demand encoder on CPU between encode phases. | Encoder remains resident. |
+| `vae` | Stages plan-declared on-demand video/audio VAE components on CPU and loads them only around encode or decode. | VAE remains resident. |
+
+Component selection follows the pipeline's `OffloadPlan`; it does not move an
+arbitrary module to CPU without a safe load/offload lifecycle. Existing models
+that only declare DiT blocks continue to offload the DiT and keep undeclared
+auxiliary components resident. If an encoder-only or VAE-only selection has no
+streamable or on-demand path, startup fails explicitly instead of silently
+running fully resident.
+
+Ordinary layerwise offload accepts any supported subset. Distributed layerwise
+offload always requires `dit`; selected encoders use rank-local ordinary hooks
+and selected VAEs use rank-local staging. Neither auxiliary component joins the
+DiT weight AllGather group.
+
+MiniMax-H3 declares blockwise Qwen3-VL encoder paths and on-demand encoder,
+video-VAE, and audio-VAE lifecycles. For example:
+
+```bash
+# Maximum memory reduction: rank-local DLO for all declared components.
+vllm serve /path/to/MiniMax-H3/FL2VA --omni \
+  --enable-distributed-layerwise-offload \
+  --dlo-no-use-allgather \
+  --layerwise-offload-components dit,text_encoder,vae
+
+# Lower transfer overhead: stream only DiT blocks; keep encoder and VAEs resident.
+vllm serve /path/to/MiniMax-H3/FL2VA --omni \
+  --enable-distributed-layerwise-offload \
+  --dlo-no-use-allgather \
+  --layerwise-offload-components dit
+
+# Auxiliary-only staging is available through ordinary layerwise offload.
+vllm serve /path/to/MiniMax-H3/FL2VA --omni \
+  --enable-layerwise-offload \
+  --layerwise-offload-components text_encoder,vae
+```
+
+The equivalent Python option is a string or sequence:
+
+```python
+from vllm_omni import Omni
+
+m = Omni(
+    model="/path/to/MiniMax-H3/FL2VA",
+    enable_layerwise_offload=True,
+    layerwise_offload_components=["text_encoder", "vae"],
+)
 ```
 
 ### To Support a Model
@@ -252,6 +317,7 @@ m = Omni(
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--enable-distributed-layerwise-offload` | Enable DLO | `false` |
+| `--layerwise-offload-components LIST` | Select `dit`, `text_encoder`, and/or `vae`; DLO requires `dit` | all three |
 | `--data-parallel-size N` | Number of DP ranks; DLO weight-sharding group when AllGather is enabled | `1` |
 | `--dlo-use-allgather` | Shard + AllGather (saves CPU, requires concurrent requests) | `true` |
 | `--dlo-no-use-allgather` | Use standard-loader rank-local weights; no DLO sharding or AllGather | `false` |
@@ -284,15 +350,27 @@ from vllm_omni.diffusion.offloader import OffloadPlan
 
 class MyPipeline(nn.Module):
     _dit_modules = ["transformer"]
+    _encoder_modules = ["text_encoder"]
+    _vae_modules = ["vae"]
     _offload_plan = OffloadPlan(
         block_attrs={"transformer": ("blocks",)},
         offload_submodules={"context_encoder": "layers"},
+        encoder_block_attrs={"text_encoder": ("model.layers",)},
+        on_demand_component_paths=frozenset({"text_encoder", "vae"}),
     )
 ```
 
-When not declared, the offloader falls back to `_layerwise_offload_blocks_attrs`
-and heuristic attribute search.  This is backward-compatible — existing models
-work without any changes.
+`block_attrs` and `offload_submodules` describe DiT topology.
+`encoder_block_attrs` maps every supported encoder path to one or more
+`nn.ModuleList` block paths; these blocks use rank-local ordinary layerwise
+hooks. `on_demand_component_paths` lists pipeline components whose forward path
+explicitly loads them to the device and offloads them after use.
+
+When an `OffloadPlan` is not declared, DiT discovery falls back to
+`_layerwise_offload_blocks_attrs` and heuristic attribute search. This preserves
+existing DiT-only support. Component-selective encoder and VAE offload requires
+plan-declared block paths or an on-demand lifecycle; an auxiliary-only request
+without either contract fails at startup.
 
 ### DP Multi-concurrency
 
@@ -376,6 +454,7 @@ reasoner/generator components inside the model forward pass.
 | SoulXSingerPipeline / SoulXSingerSVCPipeline | `Soul-AILab/SoulX-Singer` | `DiffLlama` (`cfm_decoder.model.diff_estimator`) | ✓ | ✓ | - | `"layers"` |
 | BagelPipeline | `ByteDance-Seed/BAGEL-7B-MoT` | `Qwen2MoTModel` | - | ✓ | - | `"layers"`, `"customized modules"` |
 | Cosmos3OmniDiffusersPipeline | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | `Cosmos3VFMTransformer`, `Cosmos3LanguageModel` | ✓ | ✓ | ✓ | `"layers"`, `"gen_layers"` |
+| MiniMaxH3Pipeline | local `MiniMaxAI/MiniMax-H3` FL2VA or Ref2VA partition | `MiniMaxH3DiTModel` | - | ✓ | ✓ | `"blocks"`; encoder `"vision.blocks"`, `"text_model.layers"` |
 
 **Notes:**
 - Model-Level Offloading is expected to be supported by all common diffusion models (DiT and encoders) naturally
