@@ -17,6 +17,16 @@ from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_i2v import (
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu, pytest.mark.diffusion]
 
 
+def test_i2v_pipeline_declares_text_and_image_encoder_offload_blocks() -> None:
+    plan = Wan22I2VPipeline._offload_plan
+
+    assert plan.encoder_block_attrs == {
+        "text_encoder": ("encoder.block",),
+        "image_encoder": ("vision_model.encoder.layers",),
+    }
+    assert plan.on_demand_component_paths == frozenset()
+
+
 def _make_i2v_pipeline(*, expand_timesteps: bool) -> Wan22I2VPipeline:
     pipeline = object.__new__(Wan22I2VPipeline)
     nn.Module.__init__(pipeline)

@@ -28,7 +28,7 @@ from vllm.logger import init_logger
 from vllm_omni.diffusion.hooks import HookRegistry, ModelHook
 from vllm_omni.platforms import current_omni_platform
 
-from .base import TEXT_ENCODER_COMPONENT, VAE_COMPONENT, OffloadBackend, OffloadConfig
+from .base import VAE_COMPONENT, OffloadBackend, OffloadConfig
 from .block_discovery import get_blocks_from_dit
 from .layerwise_backend import disable_plan_encoder_layerwise_offload
 from .module_collector import ModuleDiscovery
@@ -1133,7 +1133,14 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             coord.ranks,
         )
 
-    def _register_on_demand_hook(self, module: nn.Module, label: str, *, stage_on_demand: bool = False) -> None:
+    def _register_on_demand_hook(
+        self,
+        module: nn.Module,
+        label: str,
+        *,
+        stage_on_demand: bool = False,
+        blockwise: bool = False,
+    ) -> None:
         """Prepare a pipeline-managed stage component or keep it resident.
 
         Components that expose an explicit stage lifecycle are initially
@@ -1145,6 +1152,8 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
         if stage_on_demand and callable(offload_to_cpu):
             offload_to_cpu()
             logger.info("Prepared %s (%s) for pipeline-managed staged offload", label, module.__class__.__name__)
+            return
+        if blockwise:
             return
         module.to(self.device)
         logger.info("Moved %s (%s) to GPU (resident)", label, module.__class__.__name__)
@@ -1158,7 +1167,10 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         from operator import attrgetter
 
-        from vllm_omni.diffusion.offloader.layerwise_backend import apply_block_hook
+        from vllm_omni.diffusion.offloader.layerwise_backend import (
+            _move_encoder_non_block_state_to_device,
+            apply_block_hook,
+        )
 
         hooks = []
         block_groups = []
@@ -1188,6 +1200,7 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
             return False
         # The component lifecycle uses these generic attributes to keep only
         # non-block encoder state resident during the encode phase.
+        _move_encoder_non_block_state_to_device(module, block_groups, self.device)
         module._omni_layerwise_hooks = hooks
         module._omni_layerwise_block_groups = block_groups
         module._omni_layerwise_enabled = True
@@ -1441,13 +1454,15 @@ class DistributedLayerwiseOffloadBackend(OffloadBackend):
 
         # Stage selected encoders/VAEs; keep unselected components resident.
         for enc, enc_name in zip(modules.encoders, modules.encoder_names):
-            selected = self.config.offloads(TEXT_ENCODER_COMPONENT)
-            if selected and self._try_layerwise_offload_encoder(enc, enc_name, plan):
+            selected = self.config.offloads_encoder(enc_name)
+            blockwise = selected and self._try_layerwise_offload_encoder(enc, enc_name, plan)
+            if blockwise:
                 self._encoder_modules.append(enc)
             self._register_on_demand_hook(
                 enc,
                 enc_name,
                 stage_on_demand=bool(selected and plan is not None and enc_name in plan.on_demand_component_paths),
+                blockwise=blockwise,
             )
         for vae, vae_name in zip(modules.vaes, modules.vae_names):
             selected = self.config.offloads(VAE_COMPONENT)

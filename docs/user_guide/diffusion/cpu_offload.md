@@ -160,62 +160,75 @@ vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni --enable-layerwise-offload
 
 ### Choosing which components to offload
 
-Use `--layerwise-offload-components` with a comma-separated subset of
-`dit,text_encoder,vae`. Omitting the option selects all three. The selector is
-valid only with `--enable-layerwise-offload` or
-`--enable-distributed-layerwise-offload`.
+`--layerwise-offload-components` follows the SGLang component vocabulary:
+`dit`, `text_encoder`, `image_encoder`, `vae`, `all`, and `default`. Hyphenated
+spellings such as `image-encoder` are normalized to underscores.
+
+For backward compatibility, omitting the option keeps the historical DiT-only
+behavior. The two explicit aliases have different meanings:
+
+- `all` selects every component for which the pipeline declares a safe offload
+  plan.
+- `default` expands to `text_encoder,image_encoder,vae`, matching SGLang's
+  auxiliary-component preset. It is an explicit selector, not the behavior of
+  an omitted option.
 
 | Component | Placement when selected | Placement when omitted |
 |-----------|-------------------------|------------------------|
-| `dit` | Streams model-declared DiT block lists. Distributed layerwise offload requires this component. | DiT remains resident. |
-| `text_encoder` | Streams plan-declared encoder block lists with rank-local layerwise hooks, or stages a plan-declared on-demand encoder on CPU between encode phases. | Encoder remains resident. |
-| `vae` | Stages plan-declared on-demand video/audio VAE components on CPU and loads them only around encode or decode. | VAE remains resident. |
+| `dit` | Streams model-declared DiT block lists. | DiT remains resident. |
+| `text_encoder` | Streams plan-declared text-encoder block lists, or stages a plan-declared on-demand encoder around its encode phase. | Text encoders remain resident. |
+| `image_encoder` | Streams plan-declared image-encoder block lists, or stages a plan-declared on-demand encoder around its encode phase. | Image encoders remain resident. |
+| `vae` | Stages plan-declared on-demand video/audio VAE components around encode or decode. | VAEs remain resident. |
 
-Component selection follows the pipeline's `OffloadPlan`; it does not move an
-arbitrary module to CPU without a safe load/offload lifecycle. Existing models
-that only declare DiT blocks continue to offload the DiT and keep undeclared
-auxiliary components resident. If an encoder-only or VAE-only selection has no
-streamable or on-demand path, startup fails explicitly instead of silently
-running fully resident.
+Component selection is capability-gated by the pipeline's `OffloadPlan`; it
+does not move an arbitrary module to CPU without declared block paths or a safe
+load/offload lifecycle. An auxiliary-only selection that matches no streamable
+or on-demand component fails at startup instead of silently running fully
+resident.
 
 Ordinary layerwise offload accepts any supported subset. Distributed layerwise
-offload always requires `dit`; selected encoders use rank-local ordinary hooks
-and selected VAEs use rank-local staging. Neither auxiliary component joins the
-DiT weight AllGather group.
+offload requires `dit` or `all`; selected encoders use rank-local layerwise
+hooks and selected VAEs use rank-local staging. Auxiliary components never join
+the DiT weight AllGather group. To select the DiT plus the SGLang auxiliary
+preset, use `dit,default`.
 
-Auxiliary component coverage is model-declared rather than inferred:
+Current model-declared coverage is:
 
-| Model family | `dit` | `text_encoder` / `vae` |
-|--------------|-------|------------------------|
-| MiniMax-H3 | streamed | selectable through its `OffloadPlan` |
-| Wan2.2 | streamed | resident; no auxiliary `OffloadPlan` |
-| Cosmos3 | existing model/DiT offload path | resident; no auxiliary `OffloadPlan` |
+| Model family | `dit` | `text_encoder` | `image_encoder` | `vae` |
+|--------------|-------|----------------|-----------------|-------|
+| MiniMax-H3 | streamed | Qwen3-VL blocks or on-demand staging | n/a | on-demand video/audio VAE staging |
+| Wan2.2 T2V / VACE | streamed | UMT5 `encoder.block` | n/a | resident |
+| Wan2.2 I2V | streamed | UMT5 `encoder.block` | CLIP `vision_model.encoder.layers` | resident |
+| Cosmos3 | UND `language_model.layers` and GEN `gen_layers` are both part of the DiT path | n/a | n/a | resident |
 
-Consequently, enabling component selection with its default value does not
-change Wan2.2 or Cosmos3 auxiliary placement. Their existing DiT offload path
-continues to work, while encoder-only or VAE-only selection is rejected because
-those models do not declare a safe auxiliary lifecycle.
+Cosmos3's language model is the understanding half of its transformer, not a
+pipeline text encoder. Selecting `dit` therefore already covers both Cosmos3
+UND and GEN block rings. Its VAE remains resident until the pipeline declares a
+safe phase-boundary lifecycle.
 
-MiniMax-H3 declares blockwise Qwen3-VL encoder paths and on-demand encoder,
-video-VAE, and audio-VAE lifecycles. For example:
+Examples:
 
 ```bash
-# Maximum memory reduction: rank-local DLO for all declared components.
+# MiniMax-H3: maximum declared component coverage.
 vllm serve /path/to/MiniMax-H3/FL2VA --omni \
   --enable-distributed-layerwise-offload \
   --dlo-no-use-allgather \
-  --layerwise-offload-components dit,text_encoder,vae
+  --layerwise-offload-components all
 
-# Lower transfer overhead: stream only DiT blocks; keep encoder and VAEs resident.
-vllm serve /path/to/MiniMax-H3/FL2VA --omni \
-  --enable-distributed-layerwise-offload \
-  --dlo-no-use-allgather \
-  --layerwise-offload-components dit
-
-# Auxiliary-only staging is available through ordinary layerwise offload.
-vllm serve /path/to/MiniMax-H3/FL2VA --omni \
+# Wan2.2 T2V: stream only the T5 text encoder with ordinary layerwise offload.
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni \
   --enable-layerwise-offload \
-  --layerwise-offload-components text_encoder,vae
+  --layerwise-offload-components text_encoder
+
+# Wan2.2 I2V: stream both auxiliary encoders; keep the DiT and VAE resident.
+vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni \
+  --enable-layerwise-offload \
+  --layerwise-offload-components text_encoder,image_encoder
+
+# DLO requires the DiT selector; `default` adds supported auxiliaries.
+vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni \
+  --enable-distributed-layerwise-offload \
+  --layerwise-offload-components dit,default
 ```
 
 The equivalent Python option is a string or sequence:
@@ -224,9 +237,9 @@ The equivalent Python option is a string or sequence:
 from vllm_omni import Omni
 
 m = Omni(
-    model="/path/to/MiniMax-H3/FL2VA",
+    model="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
     enable_layerwise_offload=True,
-    layerwise_offload_components=["text_encoder", "vae"],
+    layerwise_offload_components=["text_encoder", "image_encoder"],
 )
 ```
 
@@ -330,7 +343,7 @@ m = Omni(
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--enable-distributed-layerwise-offload` | Enable DLO | `false` |
-| `--layerwise-offload-components LIST` | Select `dit`, `text_encoder`, and/or `vae`; DLO requires `dit` | all three |
+| `--layerwise-offload-components LIST` | Select component names or `all`/`default`; DLO requires `dit` or `all` | `dit` |
 | `--data-parallel-size N` | Number of DP ranks; DLO weight-sharding group when AllGather is enabled | `1` |
 | `--dlo-use-allgather` | Shard + AllGather (saves CPU, requires concurrent requests) | `true` |
 | `--dlo-no-use-allgather` | Use standard-loader rank-local weights; no DLO sharding or AllGather | `false` |
