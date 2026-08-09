@@ -183,6 +183,19 @@ offload always requires `dit`; selected encoders use rank-local ordinary hooks
 and selected VAEs use rank-local staging. Neither auxiliary component joins the
 DiT weight AllGather group.
 
+Auxiliary component coverage is model-declared rather than inferred:
+
+| Model family | `dit` | `text_encoder` / `vae` |
+|--------------|-------|------------------------|
+| MiniMax-H3 | streamed | selectable through its `OffloadPlan` |
+| Wan2.2 | streamed | resident; no auxiliary `OffloadPlan` |
+| Cosmos3 | existing model/DiT offload path | resident; no auxiliary `OffloadPlan` |
+
+Consequently, enabling component selection with its default value does not
+change Wan2.2 or Cosmos3 auxiliary placement. Their existing DiT offload path
+continues to work, while encoder-only or VAE-only selection is rejected because
+those models do not declare a safe auxiliary lifecycle.
+
 MiniMax-H3 declares blockwise Qwen3-VL encoder paths and on-demand encoder,
 video-VAE, and audio-VAE lifecycles. For example:
 
