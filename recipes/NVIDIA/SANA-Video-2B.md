@@ -153,8 +153,9 @@ validated compatibility/reference backend.
 
 #### Known limitations
 
-- Sequence/tensor/CFG parallelism, Cache-DiT, TeaCache, and step execution are
-  not validated for the native pipeline.
+- The native pipeline supports tensor parallelism (2 GPUs), sequence
+  parallelism (2 or 4 GPUs) and CFG parallelism; Cache-DiT, TeaCache, and step
+  execution are not validated.
 - The Diffusers backend is a compatibility path and does not provide native
   vLLM-Omni parallelism or continuous batching.
 - The native pipeline still uses the checkpoint-compatible Diffusers

@@ -127,8 +127,9 @@ same `/v1/videos` API as the native pipelines.
 
 ## Parallelism
 
-The native pipelines support tensor parallelism and CFG parallelism, on the
-same attention backend as above. Tensor parallelism is limited to 2 GPUs.
+The native pipelines support tensor parallelism, sequence parallelism and CFG
+parallelism, on the same attention backend as above. Tensor parallelism is
+limited to 2 GPUs; sequence parallelism supports 2 or 4 GPUs.
 
 Tensor parallelism on 2 GPUs:
 
@@ -142,15 +143,30 @@ vllm serve Efficient-Large-Model/SANA-Video_2B_480p_diffusers \
   --port 8091
 ```
 
-For CFG parallelism on 2 GPUs, replace `--tensor-parallel-size 2` with
-`--cfg-parallel-size 2`; it splits the guided and unguided branches across the
-two GPUs and only helps when `guidance_scale` is above 1. Passing both flags
-combines the two on 4 GPUs.
+Sequence parallelism on 2 GPUs (replace `--tensor-parallel-size 2` with):
 
-Whether tensor parallelism lowers latency depends on the interconnect. Each
-transformer block adds an all-reduce, so it speeds up generation only on fast
-GPU links such as NVLink and can be slower than a single GPU on PCIe-only
-systems. Measure on your hardware before enabling it.
+```bash
+  --usp 2
+```
+
+The `--usp` flag carries the sequence parallel degree. On SANA-Video the
+implementation is not Ulysses all-to-all: video frames are sharded across
+ranks and the linear-attention state is combined with one small all-reduce
+per block, which is far less communication than tensor parallelism needs.
+Ring and AllGather-KV sequence parallel do not apply to SANA's linear
+attention and are rejected.
+
+For CFG parallelism on 2 GPUs, use `--cfg-parallel-size 2` instead; it splits
+the guided and unguided branches across the two GPUs and only helps when
+`guidance_scale` is above 1. CFG parallelism combines with either tensor
+parallelism or sequence parallelism on 4 GPUs; combining tensor and sequence
+parallelism with each other is not supported.
+
+Whether these lower latency depends on the interconnect. Each transformer
+block adds an all-reduce under tensor parallelism, so it speeds up generation
+only on fast GPU links such as NVLink and can be slower than a single GPU on
+PCIe-only systems. Sequence parallelism communicates far less per block, but
+was only measured on NVLink. Measure on your hardware before enabling either.
 
 ## Generation parameters
 
@@ -173,8 +189,8 @@ corresponding Diffusers-adapter I2V request peaked at approximately 25.6 GiB.
 Available memory depends on the task, backend, allocator state, and software
 versions.
 
-- Native tensor parallelism (up to 2 GPUs) and CFG parallelism are supported.
-  Sequence parallelism and Cache-DiT are not yet available.
+- Native tensor parallelism (up to 2 GPUs), sequence parallelism (2 or 4
+  GPUs) and CFG parallelism are supported. Cache-DiT is not yet available.
 - The Diffusers adapter is a compatibility path and does not provide native
   vLLM-Omni parallelism or continuous batching.
 - The native pipelines retain the checkpoint-compatible Diffusers scheduler.
