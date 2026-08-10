@@ -280,6 +280,14 @@ filterwarnings = [
     "ignore:.*does not have '__bases__' attribute.*:UserWarning",
 ]
 
+[tool.coverage.run]
+# Online-serving tests launch the server via subprocess.Popen and stop it with
+# SIGTERM. pytest-cov no longer instruments subprocesses implicitly, and a
+# SIGTERM-ed process discards its data, so without these two options a coverage
+# run over an online test measures only the pytest parent.
+patch = ["subprocess"]
+sigterm = true
+
 [tool.typos.default]
 extend-ignore-identifiers-re = [
     ".*_thw",
