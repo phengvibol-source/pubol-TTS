@@ -282,6 +282,7 @@ def _conditioning_cache_salt(request, tts_params: dict | None = None) -> str:
 
 class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
     _diffusion_mode: bool = False
+    _media_connector: MediaConnector | None = None
     _tts_executor: ThreadPoolExecutor | None = None
 
     def _init_speaker_storage(self) -> None:
@@ -401,6 +402,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         diffusion_engine: "Any",
         model_name: str,
         stage_configs: "list[Any] | None" = None,
+        media_connector: MediaConnector | None = None,
     ) -> "OmniOpenAIServingSpeech":
         """Create a speech serving instance for pure diffusion TTS models.
 
@@ -412,6 +414,7 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
         instance._diffusion_engine = diffusion_engine
         instance._diffusion_model_name = model_name
         instance._diffusion_stage_configs = stage_configs
+        instance._media_connector = media_connector if media_connector is not None else MediaConnector()
         instance._tts_model_type = "omnivoice"
         instance._is_tts = False
         # Diffusion-only instances don't have a TTS stage; set None so any
@@ -495,6 +498,15 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
                 ctx = SpeechServingContext(server=self, engine_client=self.engine_client)
                 self._adapter = adapter_cls(ctx)
                 logger.info("Resolved TTS serving adapter: %s", adapter_cls.__name__)
+
+    def _get_media_connector(self) -> MediaConnector:
+        if self._media_connector is None:
+            model_config = self.model_config
+            self._media_connector = MediaConnector(
+                allowed_local_media_path=model_config.allowed_local_media_path,
+                allowed_media_domains=model_config.allowed_media_domains,
+            )
+        return self._media_connector
 
     def _get_tts_adapter(self):
         """Return the per-model serving adapter for the current ``_tts_model_type``.
@@ -1904,17 +1916,8 @@ class OmniOpenAIServingSpeech(OpenAIServing, AudioMixin):
             )
             return wav_list, sr
 
-        # In diffusion mode, model_config may not be available
-        if self._diffusion_mode:
-            connector = MediaConnector()
-        else:
-            model_config = self.model_config
-            connector = MediaConnector(
-                allowed_local_media_path=model_config.allowed_local_media_path,
-                allowed_media_domains=model_config.allowed_media_domains,
-            )
         fetch_start_s = time.perf_counter()
-        wav_np, sr = await connector.fetch_audio_async(ref_audio_str)
+        wav_np, sr = await self._get_media_connector().fetch_audio_async(ref_audio_str)
         fetch_decode_ms = (time.perf_counter() - fetch_start_s) * 1000.0
         wav_np = np.asarray(wav_np, dtype=np.float32)
         if wav_np.ndim > 1:
