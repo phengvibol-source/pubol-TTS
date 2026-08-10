@@ -394,19 +394,35 @@ class StageEngineCoreClientBase(StageClientBase):
         and the original prompt.
         """
         if self.custom_process_input_func is not None:
-            signature = inspect.signature(self.custom_process_input_func)
-            if len(signature.parameters) >= 4:
-                return self.custom_process_input_func(
-                    source_outputs,
-                    prompt,
-                    self.requires_multimodal_data,
-                    streaming_context,
+            parameters = inspect.signature(self.custom_process_input_func).parameters
+            positional_parameters = [
+                parameter
+                for parameter in parameters.values()
+                if parameter.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
                 )
-            return self.custom_process_input_func(
+            ]
+            args = [
                 source_outputs,
                 prompt,
                 self.requires_multimodal_data,
-            )
+            ]
+            # Some stage input processors take streaming_context as their
+            # fourth positional argument. Keyword-only parameters do not count.
+            if len(positional_parameters) >= 4:
+                args.append(streaming_context)
+
+            kwargs = {}
+            target_model_config = parameters.get("target_model_config")
+            if target_model_config is not None:
+                # JoyAI only: its TTS bridge needs the downstream Qwen3-TTS
+                # model config to calculate the exact prompt length.
+                if target_model_config.kind is not inspect.Parameter.KEYWORD_ONLY:
+                    raise TypeError("target_model_config must be a keyword-only parameter")
+                kwargs["target_model_config"] = self.vllm_config.model_config
+            return self.custom_process_input_func(*args, **kwargs)
 
         if not self.engine_input_source:
             raise ValueError(f"engine_input_source empty for stage {self.stage_id}")
