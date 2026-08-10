@@ -30,6 +30,9 @@ MODEL_REPO_ID = "MiniMaxAI/MiniMax-H3"
 # The previously pinned revision was removed from the Hugging Face repository.
 MODEL_REVISION = "main"
 MODEL_ENV_VAR = "VLLM_TEST_MINIMAX_H3_FL2VA_MODEL"
+MODELOPT_MODEL_REPO_ID = "feizhai123/MiniMax-H3-ModelOpt-Mixed9-Dynamic-FP8"
+MODELOPT_MODEL_REVISION = "98f87ad983dbcd6a956b6623308626b2245b5098"
+MODELOPT_MODEL_ENV_VAR = "VLLM_TEST_MINIMAX_H3_MODELOPT_FP8_MODEL"
 # Keep the official asset link visible in the test report. Hugging Face's
 # ``blob`` URL is an HTML page, so resolve it to the raw asset for download.
 REFERENCE_VIDEO_URL = "https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/assets/t2va.mp4"
@@ -52,6 +55,18 @@ DURATION_SECONDS = 10.0
 SEED = 0
 SSIM_THRESHOLD = 0.82
 PSNR_THRESHOLD = 20.0
+MODELOPT_FP8_SSIM_THRESHOLD = 0.72
+MODELOPT_FP8_PSNR_THRESHOLD = 20.0
+MODELOPT_FP8_PROMPT = (
+    "In a snowy blue-purple forest, a small white spirit carefully walks past "
+    "a sleeping giant; footsteps crunch in the snow while the creature breathes softly."
+)
+MODELOPT_FP8_WIDTH = 672
+MODELOPT_FP8_HEIGHT = 384
+MODELOPT_FP8_NUM_FRAMES = 107
+MODELOPT_FP8_NUM_INFERENCE_STEPS = 10
+MODELOPT_FP8_DURATION_SECONDS = 4.0
+MODELOPT_FP8_SEED = 1101
 REQUEST_TIMEOUT_SECONDS = 60 * 60
 
 
@@ -68,8 +83,32 @@ def _model_name() -> str:
     return str(Path(snapshot_root) / "FL2VA")
 
 
-def _server_args() -> list[str]:
-    return [
+def _modelopt_fp8_model_name() -> str:
+    configured = os.environ.get(MODELOPT_MODEL_ENV_VAR)
+    if configured:
+        model_root = Path(configured)
+    else:
+        model_root = Path(
+            snapshot_download(
+                repo_id=MODELOPT_MODEL_REPO_ID,
+                revision=MODELOPT_MODEL_REVISION,
+                allow_patterns=["FL2VA/**"],
+            )
+        )
+    model_path = model_root if model_root.name == "FL2VA" else model_root / "FL2VA"
+
+    for component in ("transformer", "text_encoder"):
+        config = json.loads((model_path / component / "config.json").read_text(encoding="utf-8"))
+        quant_config = config.get("quantization_config") or {}
+        if quant_config.get("quant_method") != "modelopt" or not str(quant_config.get("quant_algo", "")).startswith(
+            "FP8"
+        ):
+            raise ValueError(f"MiniMax H3 {component} is not a serialized ModelOpt FP8 checkpoint")
+    return str(model_path)
+
+
+def _server_args(*, use_hsdp: bool = True) -> list[str]:
+    args = [
         "--trust-remote-code",
         "--num-gpus",
         "4",
@@ -77,9 +116,6 @@ def _server_args() -> list[str]:
         "4",
         "--ring",
         "1",
-        "--use-hsdp",
-        "--hsdp-shard-size",
-        "4",
         "--text-encoder-tp-size",
         "4",
         "--vae-patch-parallel-size",
@@ -94,6 +130,9 @@ def _server_args() -> list[str]:
         "--init-timeout",
         "1800",
     ]
+    if use_hsdp:
+        args.extend(["--use-hsdp", "--hsdp-shard-size", "4"])
+    return args
 
 
 def _download_reference_video(output_dir: Path) -> Path:
@@ -139,37 +178,36 @@ def _probe_audio(path: Path) -> dict[str, str | int]:
     }
 
 
-@hardware_test(res={"cuda": "H100"}, num_cards=4)
-def test_minimax_h3_t2va_matches_official_reference(
-    accuracy_artifact_root: Path,
+def _generate_t2va(
+    *,
+    model: str,
+    output_path: Path,
+    prompt: str,
+    width: int,
+    height: int,
+    num_inference_steps: int,
+    duration_seconds: float,
+    seed: int,
+    server_args: list[str],
 ) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("MiniMax H3 T2VA accuracy test requires CUDA.")
-
-    probe_binary("ffmpeg")
-    probe_binary("ffprobe")
-    output_dir = reset_artifact_dir(accuracy_artifact_root / "minimax_h3_t2va")
-    reference_path = _download_reference_video(output_dir)
-    generated_path = output_dir / "vllm_omni.mp4"
-
     server_env = {
         "FLASHINFER_DISABLE_VERSION_CHECK": "1",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "VLLM_OMNI_VIDEO_SYNC_TIMEOUT": str(REQUEST_TIMEOUT_SECONDS),
-        "VLLM_OMNI_STORAGE_PATH": str(output_dir / "storage"),
+        "VLLM_OMNI_STORAGE_PATH": str(output_path.parent / f"{output_path.stem}_storage"),
     }
     request_data = {
-        "prompt": PROMPT,
-        "width": str(WIDTH),
-        "height": str(HEIGHT),
+        "prompt": prompt,
+        "width": str(width),
+        "height": str(height),
         "fps": str(FPS),
-        "num_inference_steps": str(NUM_INFERENCE_STEPS),
+        "num_inference_steps": str(num_inference_steps),
         "flow_shift": str(FLOW_SHIFT),
-        "seed": str(SEED),
+        "seed": str(seed),
         "extra_params": json.dumps(
             {
                 "task": "t2va",
-                "duration": DURATION_SECONDS,
+                "duration": duration_seconds,
                 "aspect_ratio": "16:9",
                 "audio_flow_shift": AUDIO_FLOW_SHIFT,
             }
@@ -177,8 +215,8 @@ def test_minimax_h3_t2va_matches_official_reference(
     }
 
     with OmniServer(
-        _model_name(),
-        _server_args(),
+        model,
+        server_args,
         env_dict=server_env,
         use_omni=True,
     ) as server:
@@ -190,7 +228,31 @@ def test_minimax_h3_t2va_matches_official_reference(
 
     response.raise_for_status()
     assert response.headers["content-type"].startswith("video/mp4")
-    generated_path.write_bytes(response.content)
+    output_path.write_bytes(response.content)
+
+
+def _run_t2va_accuracy(
+    *,
+    model: str,
+    output_dir: Path,
+    label: str,
+    ssim_threshold: float,
+    psnr_threshold: float,
+    server_args: list[str],
+) -> None:
+    reference_path = _download_reference_video(output_dir)
+    generated_path = output_dir / "vllm_omni.mp4"
+    _generate_t2va(
+        model=model,
+        output_path=generated_path,
+        prompt=PROMPT,
+        width=WIDTH,
+        height=HEIGHT,
+        num_inference_steps=NUM_INFERENCE_STEPS,
+        duration_seconds=DURATION_SECONDS,
+        seed=SEED,
+        server_args=server_args,
+    )
 
     reference_metadata = probe_video(reference_path)
     generated_metadata = probe_video(generated_path)
@@ -208,9 +270,86 @@ def test_minimax_h3_t2va_matches_official_reference(
     assert _probe_audio(generated_path) == expected_audio
 
     assert_video_similarity_metrics(
-        label="minimax_h3_t2va_official_reference",
+        label=label,
         online_path=generated_path,
         offline_path=reference_path,
+        ssim_threshold=ssim_threshold,
+        psnr_threshold=psnr_threshold,
+    )
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=4)
+def test_minimax_h3_t2va_matches_official_reference(
+    accuracy_artifact_root: Path,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("MiniMax H3 T2VA accuracy test requires CUDA.")
+
+    probe_binary("ffmpeg")
+    probe_binary("ffprobe")
+    output_dir = reset_artifact_dir(accuracy_artifact_root / "minimax_h3_t2va")
+    _run_t2va_accuracy(
+        model=_model_name(),
+        output_dir=output_dir,
+        label="minimax_h3_t2va_official_reference",
         ssim_threshold=SSIM_THRESHOLD,
         psnr_threshold=PSNR_THRESHOLD,
+        server_args=_server_args(),
+    )
+
+
+@hardware_test(res={"cuda": "H100"}, num_cards=4)
+def test_minimax_h3_modelopt_fp8_t2va_matches_bf16(
+    accuracy_artifact_root: Path,
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("MiniMax H3 ModelOpt FP8 T2VA accuracy test requires CUDA.")
+
+    probe_binary("ffmpeg")
+    probe_binary("ffprobe")
+    output_dir = reset_artifact_dir(accuracy_artifact_root / "minimax_h3_modelopt_fp8_t2va")
+    bf16_path = output_dir / "bf16.mp4"
+    fp8_path = output_dir / "modelopt_fp8.mp4"
+    server_args = [*_server_args(use_hsdp=False), "--enforce-eager"]
+
+    _generate_t2va(
+        model=_model_name(),
+        output_path=bf16_path,
+        prompt=MODELOPT_FP8_PROMPT,
+        width=MODELOPT_FP8_WIDTH,
+        height=MODELOPT_FP8_HEIGHT,
+        num_inference_steps=MODELOPT_FP8_NUM_INFERENCE_STEPS,
+        duration_seconds=MODELOPT_FP8_DURATION_SECONDS,
+        seed=MODELOPT_FP8_SEED,
+        server_args=server_args,
+    )
+    _generate_t2va(
+        model=_modelopt_fp8_model_name(),
+        output_path=fp8_path,
+        prompt=MODELOPT_FP8_PROMPT,
+        width=MODELOPT_FP8_WIDTH,
+        height=MODELOPT_FP8_HEIGHT,
+        num_inference_steps=MODELOPT_FP8_NUM_INFERENCE_STEPS,
+        duration_seconds=MODELOPT_FP8_DURATION_SECONDS,
+        seed=MODELOPT_FP8_SEED,
+        server_args=[*server_args, "--force-cutlass-fp8"],
+    )
+
+    bf16_metadata = probe_video(bf16_path)
+    fp8_metadata = probe_video(fp8_path)
+    assert bf16_metadata == fp8_metadata
+    assert_video_metadata(
+        fp8_metadata,
+        width=MODELOPT_FP8_WIDTH,
+        height=MODELOPT_FP8_HEIGHT,
+        fps=FPS,
+        frame_count=MODELOPT_FP8_NUM_FRAMES,
+    )
+    assert _probe_audio(bf16_path) == _probe_audio(fp8_path)
+    assert_video_similarity_metrics(
+        label="minimax_h3_modelopt_fp8_t2va_bf16",
+        online_path=fp8_path,
+        offline_path=bf16_path,
+        ssim_threshold=MODELOPT_FP8_SSIM_THRESHOLD,
+        psnr_threshold=MODELOPT_FP8_PSNR_THRESHOLD,
     )

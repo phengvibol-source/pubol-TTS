@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from contextlib import contextmanager
@@ -20,6 +21,7 @@ import torch.nn as nn
 from PIL import Image
 from transformers import Qwen2TokenizerFast, Qwen3VLProcessor
 from vllm.logger import init_logger
+from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_omni.diffusion import envs
 from vllm_omni.diffusion.cache.cachedit import (
@@ -155,6 +157,7 @@ def _resolve_minimax_h3_model_root(
         if path.name in {"FL2VA", "Ref2VA"} and (path / "model_index.json").is_file():
             return path.parent
         return path
+
     allow_patterns = (
         MINIMAX_H3_DOWNLOAD_PATTERNS if partition == "combined" else MINIMAX_H3_TASK_DOWNLOAD_PATTERNS[partition]
     )
@@ -167,6 +170,38 @@ def _resolve_minimax_h3_model_root(
             require_all=True,
         )
     )
+
+
+_MINIMAX_H3_TRANSFORMER_MAPPER = WeightsMapper(
+    orig_to_new_substr={
+        ".attn.norm_q": ".attn.q_norm",
+        ".attn.norm_k": ".attn.k_norm",
+        ".attn.to_out.0": ".attn.out_proj",
+        ".ff.net.0.proj": ".mlp.fc1",
+        ".ff.net.2": ".mlp.fc2",
+    },
+    orig_to_new_prefix={
+        "audio_proj_in": "audio_patch_proj",
+        "audio_proj_out": "final_layer.audio_out",
+        "context_embedder": "condition_proj",
+        "norm_out.linear": "final_layer.adaln_proj.linear",
+        "norm_out.norm": "final_layer.norm",
+        "proj_in": "video_patch_proj",
+        "proj_out": "final_layer.video_out",
+        "time_embedder.linear_1": "time_embedder.proj_in",
+        "time_embedder.linear_2": "time_embedder.proj_out",
+        "token_refiner.refiner_blocks": "token_refiner.blocks",
+        "transformer_blocks": "blocks",
+    },
+)
+
+_MINIMAX_H3_QUANT_IGNORE_MAPPER = _MINIMAX_H3_TRANSFORMER_MAPPER | WeightsMapper(
+    orig_to_new_substr={
+        ".attn.to_out": ".attn.out_proj",
+        ".ff.net.0": ".mlp.fc1",
+        ".ff": ".mlp",
+    }
+)
 
 
 def _resolve_component_quant_config(quant_config, component: str):
@@ -542,6 +577,75 @@ class MiniMaxH3Pipeline(
         "decode",
     ]
     dummy_run_num_frames: ClassVar[int] = 0
+    _INTERNAL_TRANSFORMER_ROOTS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "audio_patch_proj",
+            "blocks",
+            "condition_proj",
+            "final_layer",
+            "rope",
+            "time_embedder",
+            "token_refiner",
+            "video_patch_proj",
+        }
+    )
+    _DIFFUSERS_TRANSFORMER_ROOTS: ClassVar[frozenset[str]] = frozenset(
+        {
+            "audio_proj_in",
+            "audio_proj_out",
+            "context_embedder",
+            "norm_out",
+            "proj_in",
+            "proj_out",
+            "time_embedder",
+            "token_refiner",
+            "transformer_blocks",
+        }
+    )
+
+    hf_to_vllm_mapper = _MINIMAX_H3_QUANT_IGNORE_MAPPER
+    packed_modules_mapping: ClassVar[dict[str, list[str]]] = {
+        "qkv_proj": ["to_q", "to_k", "to_v"],
+    }
+
+    @staticmethod
+    def remap_checkpoint_key(key: str) -> str | tuple[str, str] | None:
+        """Map Diffusers ModelOpt H3 tensors to the custom fused H3 model."""
+        prefix = "transformer."
+        if not key.startswith(prefix):
+            return None
+        source = key[len(prefix) :]
+        root = source.partition(".")[0]
+        overlapping_diffusers_layout = source.startswith(("time_embedder.linear_", "token_refiner.refiner_blocks."))
+        if root in MiniMaxH3Pipeline._INTERNAL_TRANSFORMER_ROOTS and not overlapping_diffusers_layout:
+            target = prefix + source
+            return target, target
+        if root not in MiniMaxH3Pipeline._DIFFUSERS_TRANSFORMER_ROOTS:
+            return None
+
+        diffusers_fc1 = ".ff.net.0.proj." in source
+        target = _MINIMAX_H3_TRANSFORMER_MAPPER.apply_list([source])[0]
+
+        qkv_match = re.search(r"\.attn\.to_([qkv])\.(weight|weight_scale|input_scale)$", target)
+        if qkv_match:
+            shard_id, suffix = qkv_match.groups()
+            base = target[: qkv_match.start()]
+            parameter_name = f"{prefix}{base}.attn.qkv_proj.{suffix}"
+            output_name = f"{prefix}{base}.attn.qkv_proj.to_{shard_id}.{suffix}"
+            return parameter_name, output_name
+
+        if diffusers_fc1:
+            parameter_name = prefix + target
+            if target.endswith(".mlp.fc1.weight"):
+                output_name = parameter_name.removesuffix(".weight") + ".diffusers_weight"
+                return parameter_name, output_name
+            if target.endswith(".mlp.fc1.weight_scale"):
+                output_name = parameter_name.removesuffix(".weight_scale") + ".diffusers_weight_scale"
+                return parameter_name, output_name
+            return parameter_name, parameter_name
+
+        parameter_name = prefix + target
+        return parameter_name, parameter_name
 
     def adopt_cache_dit_backend(self, backend: CacheDiTBackend) -> None:
         """Adopt runner-installed generic Cache-DiT for request transitions."""
@@ -631,6 +735,9 @@ class MiniMaxH3Pipeline(
             od_config.quantization_config,
             "transformer",
         )
+        if transformer_quant_config is not None:
+            transformer_quant_config.apply_vllm_mapper(self.hf_to_vllm_mapper)
+            transformer_quant_config.packed_modules_mapping = self.packed_modules_mapping
         self.transformer = MiniMaxH3DiTModel(
             od_config,
             quant_config=transformer_quant_config,
