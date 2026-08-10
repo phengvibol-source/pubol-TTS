@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Unit tests for ModuleDiscovery and SupportsModuleOffload."""
+"""Unit tests for ModuleDiscovery and SupportsComponentDiscovery."""
 
 from typing import ClassVar
 
 import pytest
 from torch import nn
 
-from vllm_omni.diffusion.models.interface import SupportsModuleOffload
+from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 from vllm_omni.diffusion.offloader.module_collector import ModuleDiscovery
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
@@ -57,7 +57,7 @@ class DuplicateAttrPipeline(nn.Module):
         self.vae = nn.Linear(10, 10)
 
 
-class ProtocolPipeline(nn.Module, SupportsModuleOffload):
+class ProtocolPipeline(nn.Module, SupportsComponentDiscovery):
     """Pipeline with non-standard names, using the protocol."""
 
     _dit_modules: ClassVar[list[str]] = ["gen_transformer"]
@@ -74,7 +74,7 @@ class ProtocolPipeline(nn.Module, SupportsModuleOffload):
         self.transformer = nn.Linear(10, 10)
 
 
-class MissingAttrPipeline(nn.Module, SupportsModuleOffload):
+class MissingAttrPipeline(nn.Module, SupportsComponentDiscovery):
     """Pipeline that declares a non-existent attribute."""
 
     _dit_modules: ClassVar[list[str]] = ["transformer"]
@@ -87,7 +87,7 @@ class MissingAttrPipeline(nn.Module, SupportsModuleOffload):
         self.vae = nn.Linear(10, 10)
 
 
-class MissingIntermediatePipeline(nn.Module, SupportsModuleOffload):
+class MissingIntermediatePipeline(nn.Module, SupportsComponentDiscovery):
     """Pipeline with dotted path referencing non-existent intermediate."""
 
     _dit_modules: ClassVar[list[str]] = ["nonexistent.transformer"]
@@ -98,7 +98,7 @@ class MissingIntermediatePipeline(nn.Module, SupportsModuleOffload):
         super().__init__()
 
 
-class NestedPipeline(nn.Module, SupportsModuleOffload):
+class NestedPipeline(nn.Module, SupportsComponentDiscovery):
     """Pipeline with nested modules accessed via dotted paths."""
 
     _dit_modules: ClassVar[list[str]] = ["pipe.transformer"]
@@ -113,7 +113,7 @@ class NestedPipeline(nn.Module, SupportsModuleOffload):
         self.vae = nn.Linear(10, 10)
 
 
-class ResidentPipeline(nn.Module, SupportsModuleOffload):
+class ResidentPipeline(nn.Module, SupportsComponentDiscovery):
     """Pipeline with resident modules that must stay on GPU."""
 
     _dit_modules: ClassVar[list[str]] = ["language_model.model"]
@@ -134,7 +134,7 @@ class ResidentPipeline(nn.Module, SupportsModuleOffload):
         self.vae = nn.Linear(10, 10)
 
 
-class MultiVaePipeline(nn.Module, SupportsModuleOffload):
+class MultiVaePipeline(nn.Module, SupportsComponentDiscovery):
     """Pipeline with multiple VAEs."""
 
     _dit_modules: ClassVar[list[str]] = ["transformer"]
@@ -149,19 +149,53 @@ class MultiVaePipeline(nn.Module, SupportsModuleOffload):
         self.audio_vae = nn.Linear(10, 10)
 
 
+class SiblingDiTsPipeline(nn.Module, SupportsComponentDiscovery):
+    """Two independent DiTs (e.g. a MoE transformer pair)."""
+
+    _dit_modules: ClassVar[list[str]] = ["transformer", "transformer_2"]
+    _encoder_modules: ClassVar[list[str]] = []
+    _vae_modules: ClassVar[list[str]] = ["vae"]
+
+    def __init__(self):
+        super().__init__()
+        self.transformer = nn.Linear(10, 10)
+        self.transformer_2 = nn.Linear(10, 10)
+        self.vae = nn.Linear(10, 10)
+
+
+class NestedDiTPipeline(nn.Module, SupportsComponentDiscovery):
+    """Cosmos3-like: a DiT plus one of its own submodules listed as a DiT.
+
+    The nested entry exists so offloading can treat the inner stack as an
+    independent ring; the outer DiT's _hsdp_shard_conditions still own all
+    nested blocks for sharding. Order is nested-first, matching Cosmos3.
+    """
+
+    _dit_modules: ClassVar[list[str]] = ["transformer.language_model", "transformer"]
+    _encoder_modules: ClassVar[list[str]] = []
+    _vae_modules: ClassVar[list[str]] = ["vae"]
+
+    def __init__(self):
+        super().__init__()
+        self.transformer = nn.Module()
+        self.transformer.language_model = nn.Linear(10, 10)
+        self.transformer.gen_layers = nn.Linear(10, 10)
+        self.vae = nn.Linear(10, 10)
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
 
 
 class TestFallbackDiscovery:
-    """Test the fallback attribute scan (no SupportsModuleOffload)."""
+    """Test the fallback attribute scan (no SupportsComponentDiscovery)."""
 
     def test_discovers_standard_attrs(self):
         pipeline = FallbackPipeline()
         result = ModuleDiscovery.discover(pipeline)
 
-        assert not isinstance(pipeline, SupportsModuleOffload)
+        assert not isinstance(pipeline, SupportsComponentDiscovery)
         assert result.dit_names == ["transformer"]
         assert result.dits[0] is pipeline.transformer
         assert result.encoder_names == ["text_encoder", "text_encoder_2"]
@@ -183,13 +217,13 @@ class TestFallbackDiscovery:
 
 
 class TestProtocolDiscovery:
-    """Test discovery via SupportsModuleOffload protocol."""
+    """Test discovery via SupportsComponentDiscovery protocol."""
 
     def test_discovers_declared_attrs_and_ignores_undeclared(self):
         pipeline = ProtocolPipeline()
         result = ModuleDiscovery.discover(pipeline)
 
-        assert isinstance(pipeline, SupportsModuleOffload)
+        assert isinstance(pipeline, SupportsComponentDiscovery)
         assert result.dit_names == ["gen_transformer"]
         assert result.encoder_names == ["mllm", "vision_model"]
         assert len(result.vaes) == 1
@@ -238,3 +272,35 @@ class TestProtocolDiscovery:
         assert len(result.vaes) == 2
         assert result.vaes[0] is pipeline.vae
         assert result.vaes[1] is pipeline.audio_vae
+
+
+class TestOutermostDits:
+    """PipelineModules.outermost_dits() drops DiTs nested inside another DiT.
+
+    HSDP shards each returned DiT via its own _hsdp_shard_conditions, so a DiT
+    nested inside another discovered DiT must be excluded: it is already covered
+    by its ancestor's conditions and may not declare conditions of its own.
+    """
+
+    def test_keeps_independent_sibling_dits(self):
+        result = ModuleDiscovery.discover(SiblingDiTsPipeline())
+
+        names, modules = result.outermost_dits()
+
+        assert names == ["transformer", "transformer_2"]
+        assert [id(m) for m in modules] == [id(m) for m in result.dits]
+
+    def test_drops_nested_dit_keeping_only_ancestor(self):
+        pipeline = NestedDiTPipeline()
+        result = ModuleDiscovery.discover(pipeline)
+
+        # Discovery sees both, nested-first (matches Cosmos3's _dit_modules order).
+        assert result.dit_names == ["transformer.language_model", "transformer"]
+
+        names, modules = result.outermost_dits()
+
+        # Only the ancestor survives; sharding the nested condition-less stack
+        # again would double-wrap its blocks and raise in apply_hsdp_to_model.
+        assert names == ["transformer"]
+        assert len(modules) == 1
+        assert modules[0] is pipeline.transformer

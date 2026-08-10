@@ -7,7 +7,7 @@ from operator import attrgetter
 from torch import nn
 from vllm.logger import init_logger
 
-from vllm_omni.diffusion.models.interface import SupportsModuleOffload
+from vllm_omni.diffusion.models.interface import SupportsComponentDiscovery
 
 logger = init_logger(__name__)
 
@@ -19,21 +19,54 @@ class PipelineModules:
     encoders: list[nn.Module]
     encoder_names: list[str]
     vaes: list[nn.Module]
+    vae_names: list[str] = field(default_factory=list)
     resident_modules: list[nn.Module] = field(default_factory=list)
     resident_names: list[str] = field(default_factory=list)
 
+    def outermost_dits(self) -> tuple[list[str], list[nn.Module]]:
+        """Discovered DiTs that are not nested inside another discovered DiT.
+
+        Some pipelines declare a DiT and one of its own submodules as separate
+        DiTs (e.g. Cosmos3 lists both ``transformer`` and the nested
+        ``transformer.language_model``) so that offloading can treat them as
+        independent rings. HSDP instead shards each DiT through that DiT's own
+        ``_hsdp_shard_conditions``; an inner DiT's blocks are already covered by
+        its ancestor's conditions, so sharding it again would double-wrap them
+        (and the inner stack may not declare conditions at all). Keeping only the
+        outermost DiTs leaves the ancestor's conditions as the single source of
+        truth for every nested block. Order follows ``dit_names``.
+        """
+
+        def is_nested_in_another_dit(dit: nn.Module) -> bool:
+            for other in self.dits:
+                if other is dit:
+                    continue
+                for submodule in other.modules():
+                    if submodule is dit:
+                        return True
+            return False
+
+        outer_names: list[str] = []
+        outer_modules: list[nn.Module] = []
+        for name, dit in zip(self.dit_names, self.dits):
+            if is_nested_in_another_dit(dit):
+                continue
+            outer_names.append(name)
+            outer_modules.append(dit)
+        return outer_names, outer_modules
+
 
 class ModuleDiscovery:
-    """Discovers pipeline components for offloading.
+    """Discovers pipeline components.
 
-    If the pipeline implements :class:`SupportsModuleOffload`,
+    If the pipeline implements :class:`SupportsComponentDiscovery`,
     its ``_dit_modules``, ``_encoder_modules``, and ``_vae_modules``
     class variables are used directly.  Otherwise, falls back to
     scanning well-known attribute names.
     """
 
     # Fallback attribute names for pipelines that do not implement
-    # SupportsModuleOffload.
+    # SupportsComponentDiscovery.
     _FALLBACK_DIT_ATTRS = [
         "transformer",
         "transformer_2",
@@ -48,10 +81,13 @@ class ModuleDiscovery:
         "text_encoder_2",
         "text_encoder_3",
         "image_encoder",
+        "vision_encoder",
+        "mllm",
     ]
     _FALLBACK_VAE_ATTRS = [
         "vae",
         "audio_vae",
+        "sound_tokenizer",
     ]
 
     @staticmethod
@@ -104,7 +140,7 @@ class ModuleDiscovery:
         Returns:
             PipelineModules with lists of discovered modules and names
         """
-        declared = isinstance(pipeline, SupportsModuleOffload)
+        declared = isinstance(pipeline, SupportsComponentDiscovery)
         if declared:
             dit_attrs = pipeline._dit_modules
             enc_attrs = pipeline._encoder_modules
@@ -118,7 +154,7 @@ class ModuleDiscovery:
 
         dit_modules, dit_names = ModuleDiscovery._collect_modules(pipeline, dit_attrs, warn_missing=declared)
         encoders, encoder_names = ModuleDiscovery._collect_modules(pipeline, enc_attrs, warn_missing=declared)
-        vaes, _ = ModuleDiscovery._collect_modules(pipeline, vae_attrs, warn_missing=declared)
+        vaes, vae_names = ModuleDiscovery._collect_modules(pipeline, vae_attrs, warn_missing=declared)
         residents, resident_names = ModuleDiscovery._collect_modules(pipeline, res_attrs, warn_missing=declared)
 
         return PipelineModules(
@@ -128,5 +164,6 @@ class ModuleDiscovery:
             encoder_names=encoder_names,
             vaes=vaes,
             resident_modules=residents,
+            vae_names=vae_names,
             resident_names=resident_names,
         )

@@ -23,11 +23,8 @@ def test_ar2diffusion_forwards_img2img_source_image():
             )
         ],
     )
-    stage = SimpleNamespace(engine_outputs=[ar_output])
-
-    [diffusion_input] = ar2diffusion(
-        stage_list=[stage],
-        engine_input_source=[0],
+    diffusion_input = ar2diffusion(
+        source_outputs=[ar_output],
         prompt={
             "prompt": "将背景更改为森林",
             "multi_modal_data": {"img2img": image},
@@ -38,7 +35,7 @@ def test_ar2diffusion_forwards_img2img_source_image():
     )
 
     assert diffusion_input["prompt"] == "将背景更改为森林"
-    assert diffusion_input["pil_image"] is image
+    assert diffusion_input["multi_modal_data"]["image"] is image
     assert diffusion_input["seed"] == 42
     assert diffusion_input["use_system_prompt"] == "en_unified"
     assert diffusion_input["extra"]["ar_generated_text"] == "latent"
