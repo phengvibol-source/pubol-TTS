@@ -750,6 +750,39 @@ audio spectral cosine 0.9589 (minimum 0.80), and audio RMS ratio 0.9342. The
 resident per-GPU peak was 68.52 GiB for BF16 and 53.51 GiB for FP8, a 22%
 reduction.
 
+### Start the serialized ModelOpt Mixed9 FP8 checkpoint
+
+The validated FL2VA-only checkpoint is
+`feizhai123/MiniMax-H3-ModelOpt-Mixed9-Dynamic-FP8`. It supports `t2va`
+and `fl2va`; it does not contain the Ref2VA DiT.
+
+Start a single-GPU resident server with CUTLASS FP8 linear kernels:
+
+```bash
+export MODEL=feizhai123/MiniMax-H3-ModelOpt-Mixed9-Dynamic-FP8
+export PORT=8091
+
+CUDA_VISIBLE_DEVICES=0 \
+VLLM_WORKER_MULTIPROC_METHOD=spawn \
+VLLM_OMNI_VIDEO_SYNC_TIMEOUT=1800 \
+vllm serve "${MODEL}" \
+  --omni \
+  --host 0.0.0.0 \
+  --port "${PORT}" \
+  --trust-remote-code \
+  --num-gpus 1 \
+  --enforce-eager \
+  --force-cutlass-fp8 \
+  --stage-init-timeout 1800 \
+  --init-timeout 2400
+```
+
+This resident configuration needs a high-memory GPU; the measured 1344x768
+T2VA peak was 86,178 MiB. Add `--enable-cpu-offload` when the active
+components do not fit in HBM, with additional host-memory and transfer-latency
+cost. Do not add `--use-hsdp`: serialized ModelOpt FP8 with HSDP is not part
+of this deployment path.
+
 ### Serialized ModelOpt Mixed9 regression
 
 The serialized ModelOpt Mixed9 checkpoint is checked against BF16 generated
