@@ -18,7 +18,18 @@ import numpy as np
 import torch
 
 from vllm_omni.diffusion.prompt_update import prompt_update_versions
+from vllm_omni.diffusion.worker.batch_layout import RequestRowLayout
 from vllm_omni.diffusion.worker.utils import StepRequestState
+
+_INTEGER_INDEX_DTYPES = frozenset(
+    {
+        torch.uint8,
+        torch.int8,
+        torch.int16,
+        torch.int32,
+        torch.int64,
+    }
+)
 
 
 def _normalize_prompt_embeds(x: torch.Tensor) -> torch.Tensor:
@@ -63,6 +74,11 @@ def _select_states(
     states: Sequence[StepRequestState],
     idx_mapping: torch.Tensor | None,
 ) -> tuple[list[StepRequestState], torch.Tensor, np.ndarray]:
+    """Select a permutation or subset of logical requests for one step.
+
+    Repeated indices are intentionally unsupported: ``idx_mapping`` maps one
+    batch entry to one distinct logical request and is not a padding map.
+    """
     if not states:
         raise ValueError("Cannot build InputBatch from empty states.")
 
@@ -72,13 +88,19 @@ def _select_states(
     else:
         if idx_mapping.ndim != 1:
             raise ValueError("idx_mapping must be a 1D tensor.")
-        idx_mapping = idx_mapping.to(dtype=torch.int32)
+        if idx_mapping.dtype not in _INTEGER_INDEX_DTYPES:
+            raise TypeError(f"idx_mapping must use an integer dtype; got {idx_mapping.dtype}.")
+
+    state_indices = idx_mapping.tolist()
+    if len(set(state_indices)) != len(state_indices):
+        raise ValueError("idx_mapping must not contain duplicate state indices.")
 
     selected_states: list[StepRequestState] = []
-    for batch_idx, state_idx in enumerate(idx_mapping.tolist()):
+    for batch_idx, state_idx in enumerate(state_indices):
         if state_idx < 0 or state_idx >= len(states):
             raise ValueError(f"idx_mapping[{batch_idx}]={state_idx} is out of range for states.")
         selected_states.append(states[state_idx])
+    idx_mapping = idx_mapping.to(dtype=torch.int32)
     return selected_states, idx_mapping, idx_mapping.detach().cpu().numpy()
 
 
@@ -537,12 +559,15 @@ def _same_composition(
     request_ids: list[str],
     idx_mapping_np: np.ndarray,
     states: Sequence[StepRequestState],
+    row_layout: RequestRowLayout,
 ) -> bool:
     if cached_batch is None:
         return False
     if cached_batch.request_ids != request_ids:
         return False
     if not np.array_equal(cached_batch.idx_mapping_np, idx_mapping_np):
+        return False
+    if cached_batch.row_layout != row_layout:
         return False
     # Midway prompt updates (typically for video generation) can change prompt_embeds without changing ids/mapping.
     # In this case, each request state manages the embedding's "version". Use it to determine if cache is still valid.
@@ -596,6 +621,11 @@ class InputBatch:
     ``states`` is a narrow escape hatch for Hunyuan-style state-driven
     pipelines that need request-private KV/cache metadata during denoise.
     Other pipelines should continue to use the standard batch fields.
+
+    ``row_layout`` explicitly maps the gathered latent/prediction rows back to
+    request-local rows. Pipelines that preserve this identity layout may keep
+    returning a tensor; pipelines that reorder output rows return their own
+    layout with ``DenoiseStepOutput``.
     """
 
     request_ids: list[str]
@@ -603,6 +633,7 @@ class InputBatch:
     num_reqs_after_padding: int
     idx_mapping: torch.Tensor
     idx_mapping_np: np.ndarray
+    row_layout: RequestRowLayout
 
     latents: torch.Tensor
     timesteps: torch.Tensor
@@ -632,6 +663,10 @@ class InputBatch:
             raise ValueError("`num_reqs` must match the number of request ids.")
         if self.num_reqs_after_padding < self.num_reqs:
             raise ValueError("`num_reqs_after_padding` must be >= `num_reqs`.")
+        if tuple(self.request_ids) != self.row_layout.request_ids:
+            raise ValueError("`request_ids` must match `row_layout.request_ids`.")
+        if self.row_layout.num_rows != int(self.latents.shape[0]):
+            raise ValueError("`row_layout` row count must match the latent batch row count.")
 
     def _refresh_dynamic_fields(
         self,
@@ -686,6 +721,10 @@ class InputBatch:
         self.num_reqs_after_padding = len(request_ids)
         self.idx_mapping = idx_mapping
         self.idx_mapping_np = idx_mapping_np
+        self.row_layout = RequestRowLayout.from_request_row_counts(
+            request_ids,
+            [int(state.latents.shape[0]) if state.latents is not None else 0 for state in selected_states],
+        )
         self.states = tuple(selected_states)
         self.latents = _prepare_latents(selected_states, out=self.latents)
         self.timesteps = _prepare_timesteps(selected_states, out=self.timesteps)
@@ -700,11 +739,20 @@ class InputBatch:
         idx_mapping: torch.Tensor | None = None,
         cached_batch: InputBatch | None = None,
     ) -> InputBatch:
-        """Build a temporary step-local batch view from request states."""
+        """Build a temporary step-local batch view from request states.
+
+        ``idx_mapping`` may reorder or select requests, but each state index
+        may appear at most once. Physical row padding belongs in request-local
+        tensors and :class:`RequestRowLayout`, not in this logical mapping.
+        """
         selected_states, idx_mapping, idx_mapping_np = _select_states(states, idx_mapping)
         request_ids = _prepare_request_ids(selected_states)
+        row_layout = RequestRowLayout.from_request_row_counts(
+            request_ids,
+            [int(state.latents.shape[0]) if state.latents is not None else 0 for state in selected_states],
+        )
 
-        if _same_composition(cached_batch, request_ids, idx_mapping_np, selected_states):
+        if _same_composition(cached_batch, request_ids, idx_mapping_np, selected_states, row_layout):
             assert cached_batch is not None
             cached_batch._repack_dynamic_fields(selected_states)
             return cached_batch
@@ -726,6 +774,7 @@ class InputBatch:
             num_reqs_after_padding=len(selected_states),
             idx_mapping=idx_mapping,
             idx_mapping_np=idx_mapping_np,
+            row_layout=row_layout,
             latents=_prepare_latents(selected_states),
             timesteps=_prepare_timesteps(selected_states),
             guidance=_prepare_guidance(selected_states),
