@@ -794,10 +794,10 @@ class SanaWmSelfAttention(nn.Module):
         self.conv_q_cam = None
         self.conv_v_cam = None
         # Softmax hybrid blocks (every ``softmax_every_n``-th) and the camera
-        # branch both run plain non-causal self-attention. Routing them through
-        # the shared Attention buys platform backend selection and the fp32
-        # fallback instead of hand-rolled SDPA calls. The camera branch gets its
-        # own module because ``cam_attn_compress`` may give it fewer heads.
+        # branch both run plain non-causal self-attention, so both go through
+        # the shared Attention for platform backend selection and the fp32
+        # fallback. The camera branch gets its own module because
+        # ``cam_attn_compress`` may give it fewer heads.
         self.softmax_attn = Attention(
             num_heads=self.num_heads,
             head_size=self.head_dim,
@@ -991,8 +991,8 @@ class SanaWmSelfAttention(nn.Module):
     ) -> torch.Tensor:
         """Apply SiLU output gate (driven by hidden_states) + final projection.
 
-        Centralised so the same shared gate/proj path is applied whether or
-        not the camera branch contributes to ``combined``.
+        The gate reads ``hidden_states``, not ``combined``, and NVlabs applies
+        it once to the main+camera sum rather than per branch.
         """
         gate = F.silu(self.output_gate(hidden_states).float())
         gated = combined * gate
@@ -1177,8 +1177,8 @@ class SanaWmSelfAttention(nn.Module):
         v_cam_trans = self._downscale_to_reference_rms(v_cam, v_cam_trans)
 
         # The shared Attention takes BSND and selects a backend that supports
-        # ``cam_head_dim``, so the branch no longer pads odd head dims up to the
-        # next SDPA-friendly size. Q/K/V stay at the module dtype for the same
+        # ``cam_head_dim`` directly, so odd head dims need no padding up to an
+        # SDPA-friendly size. Q/K/V stay at the module dtype for the same
         # reason as the main softmax path above.
         dtype_orig = hidden_states.dtype
         out = self.softmax_attn_cam(
@@ -1202,27 +1202,11 @@ class SanaWmSelfAttention(nn.Module):
         ``BidirectionalGDNUCPESinglePathLiteLABothTriton`` variant declared
         in the SANA-WM 1600M release config.
 
-        Pipeline (mirrors the released NVlabs
-        ``BidirectionalGDNUCPESinglePathLiteLABothTriton`` path):
-
-        1. Project Q/K/V from ``hidden_states`` (all three from x — UCPE is
-           NOT cross-attention; camera info enters via per-pixel projection
-           matrices).
-        2. Short conv on K (and optionally Q/V).
-        3. ``q_norm_cam`` / ``k_norm_cam`` (RMSNorm over cam_dim).
-        4. ReLU kernel + ``k_scale = D^-0.5 * S^-0.5``.
-        5. UCPE per-token block-diagonal transforms via ``cam_geometry.apply_q`` and
-           ``cam_geometry.apply_kv`` (per-ray 4x4 projection on first half + sliced
-           complex RoPE on second half).
-        6. Dynamic Beta Discounting: β_cam = β / frame_inflation_sq.clamp_min(1).
-           The released NVlabs ``BothTriton`` cam path does not apply the
-           Python ``PostUCPERenorm`` shrink step before the scan; it uses the
-           raw UCPE-transformed Q/K/V and discounts beta from their raw K
-           inflation.
-        7. **Single-path** delta-rule recurrence (numerator only, no Z
-           denominator) — forward + backward, simple sum.
-        8. **Inverse output transform**: ``cam_geometry.apply_output`` brings the recurrence
-           output from the per-ray frame back to the world frame.
+        Two things differ from the main GDN branch and are easy to get wrong:
+        Q/K/V all come from ``hidden_states`` (UCPE is not cross-attention —
+        camera information enters through the per-pixel projection matrices),
+        and the recurrence is single-path, i.e. numerator only, with no Z
+        denominator and no final divide.
 
         Returns ``(B, N, cam_dim)`` raw — caller applies ``out_proj_cam`` and
         the shared ``output_gate`` + ``proj``.
@@ -1233,16 +1217,10 @@ class SanaWmSelfAttention(nn.Module):
         if token_count != frames * spatial_tokens:
             raise ValueError(f"Sana-WM cam branch expects N=T*H*W, got N={token_count}, THW={spatial_shape}.")
 
-        # This branch feeds NVlabs' fused ``cam_prep_func`` contract from the
-        # shared geometry's projection/RoPE tensors rather than routing through
-        # its Python Q/K/V closures, which the softmax branch uses.
-
-        # 1. Projections (all from x).
         q_cam = self.q_proj_cam(hidden_states)
         k_cam = self.k_proj_cam(hidden_states)
         v_cam = self.v_proj_cam(hidden_states)
 
-        # 2. Short conv on K (and optionally Q, V).
         if self.conv_k_cam is not None:
             k_cam = self._bidirectional_temporal_short_conv(k_cam, self.conv_k_cam, spatial_shape)
         if self.conv_q_cam is not None:
@@ -1250,17 +1228,17 @@ class SanaWmSelfAttention(nn.Module):
         if self.conv_v_cam is not None:
             v_cam = self._bidirectional_temporal_short_conv(v_cam, self.conv_v_cam, spatial_shape)
 
-        # 3. q/k RMSNorm through the model's norm modules. Under TP the norm is
-        # a TensorParallelRMSNorm, which all-reduces the squared sum so the
-        # denominator spans the global channel width; doing the RMS inside
+        # Normalise through the model's own norm modules: under TP these are
+        # TensorParallelRMSNorm, which all-reduces the squared sum so the
+        # denominator spans the global channel width. Doing the RMS inside
         # cam_prep_func would normalise over this rank's head shard only. q and
         # k share a shape here, so the two reductions fuse into one.
         q_cam, k_cam = fused_qk_rms_norm(self.q_norm_cam, self.k_norm_cam, q_cam, k_cam)
         q_normed = q_cam.reshape(batch_size, token_count, self.cam_heads, self.cam_head_dim)
         k_normed = k_cam.reshape(batch_size, token_count, self.cam_heads, self.cam_head_dim)
 
-        # 4-5. Cam-prep: ReLU/K-scale, UCPE projection, RoPE, and K inflation
-        # tracking. Outputs already use NVlabs' ``(B, H, D, N)`` scan layout.
+        # cam_prep_func returns NVlabs' ``(B, H, D, N)`` scan layout directly,
+        # so nothing needs permuting before the recurrence below.
         v_raw = v_cam.reshape(batch_size, token_count, self.cam_heads, self.cam_head_dim).contiguous()
         k_scale = (self.cam_head_dim**-0.5) * (spatial_tokens**-0.5)
         q_rot_bhdn, k_rot_bhdn, v_bhdn, inflation_sq = cam_prep_func(
@@ -1274,7 +1252,10 @@ class SanaWmSelfAttention(nn.Module):
             k_scale=k_scale,
         )
 
-        # 6. Dynamic Beta Discounting (per-frame mean over spatial tokens).
+        # Discount beta by the raw K inflation instead of shrinking Q/K/V first:
+        # the released NVlabs ``BothTriton`` cam path skips the Python
+        # ``PostUCPERenorm`` step and feeds the scan the raw UCPE-transformed
+        # tensors.
         beta, decay = precomputed_gates
         inflation_per_token = inflation_sq.reshape(batch_size, self.cam_heads, frames, spatial_tokens)
         frame_inflation_sq = inflation_per_token.mean(dim=-1)  # (B, H_cam, T)
@@ -1290,8 +1271,6 @@ class SanaWmSelfAttention(nn.Module):
         beta_cam = beta / frame_inflation_sq.unsqueeze(-1).clamp_min(1.0)
         decay_cam = decay
 
-        # 7. Single-path bidirectional delta-rule recurrence on the UCPE-
-        # transformed Q/K/V (no Z denominator, no final divide).
         cam_out_bhdn, _ = _bidirectional_delta_scan(
             q_rot_bhdn.float(),
             k_rot_bhdn.float(),
@@ -1303,9 +1282,7 @@ class SanaWmSelfAttention(nn.Module):
         )
         cam_out_bhdn = cam_out_bhdn.to(q_rot_bhdn.dtype)
 
-        # 8. Apply inverse UCPE transform on the recurrence output.
-        # ``apply_output`` expects (B, H, N, D); we currently have
-        # (B, H, D, N) — transpose, apply, transpose back.
+        # ``apply_output`` expects (B, H, N, D); the scan emits (B, H, D, N).
         cam_out_bhnd = cam_out_bhdn.transpose(-1, -2).contiguous()
         cam_out_bhnd = cam_geometry.apply_output(cam_out_bhnd)
         cam_out_bhdn = cam_out_bhnd.transpose(-1, -2).contiguous()
@@ -1338,8 +1315,9 @@ class SanaWmSelfAttention(nn.Module):
             if cam_geometry is None:
                 # No camera conditioning on this request — main branch only.
                 return self._forward_gdn(hidden_states, spatial_shape, rotary_emb)
-            # Dual-branch: precompute β/decay once, run main raw, cam raw,
-            # combine, then apply shared output_gate + proj exactly once.
+            # β/decay are computed here rather than inside each branch: NVlabs
+            # drives both recurrences from one set of gates, and the camera
+            # branch then discounts beta by its own K inflation.
             beta, decay = self._compute_frame_gates(hidden_states, spatial_shape)
             main_raw, _ = self._forward_gdn_raw(
                 hidden_states,
@@ -1468,9 +1446,9 @@ class SanaWmCrossAttention(nn.Module):
         # The prompt padding mask goes to the shared Attention through
         # ``AttentionMetadata``: backends take the [B, text_len] form directly
         # and convert/reshape it themselves (``_maybe_reshape_attn_mask``), so
-        # cross-attention keeps backend selection instead of dropping to raw
-        # SDPA. ``None`` keeps the mask-free fast path - callers normalise an
-        # all-ones mask to ``None`` rather than paying for a no-op mask.
+        # cross-attention keeps backend selection. ``None`` keeps the mask-free
+        # fast path - callers normalise an all-ones mask to ``None`` rather than
+        # paying for a no-op mask.
         attn_metadata = AttentionMetadata(attn_mask=attention_mask) if attention_mask is not None else None
         attn = self.softmax_attn(query, key, value, attn_metadata)
         return self.proj(attn.flatten(2, 3))
@@ -1720,7 +1698,7 @@ class SanaWmFinalLayer(nn.Module):
         timestep_embed: torch.Tensor,
         spatial_shape: tuple[int, int, int] | None = None,
     ) -> torch.Tensor:
-        # Per-frame timestep contract dispatch.
+        # Per-frame timestep contract (see SanaWmTransformer3DModel.forward).
         if timestep_embed.ndim > 2:
             return self._forward_frame_aware(hidden_states, timestep_embed, spatial_shape)
         shift, scale = (self.scale_shift_table[None] + timestep_embed[:, None]).chunk(2, dim=1)
@@ -1973,7 +1951,6 @@ class SanaWmTransformer3DModel(nn.Module):
         # frame-aware paths that broadcast modulation over spatial tokens.
         timestep_shape = tuple(timestep.shape)
         time_embed = self.t_embedder(timestep)  # (numel, D)
-        # t_block is Sequential(SiLU, ColumnParallelLinear); index explicitly.
         _t_silu = self.t_block[0](time_embed)
         timestep_modulation = self.t_block[1](_t_silu).to(hidden_states.dtype)
         if len(timestep_shape) > 1:

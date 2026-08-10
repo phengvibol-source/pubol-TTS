@@ -60,17 +60,12 @@ from vllm_omni.model_executor.model_loader.weight_utils import download_weights_
 logger = init_logger(__name__)
 
 # The loader expects the standard diffusers layout (transformer/config.json +
-# transformer/diffusion_pytorch_model.safetensors + model_index.json). This
-# repo is that layout, converted offline from the NVlabs bespoke weights; the
-# original bespoke repo (Efficient-Large-Model/SANA-WM_bidirectional) no longer
-# loads as-is.
-#
-# Stage-1 only: transformer/ + vae/, and a model_index.json whose _class_name is
-# SanaWmPipeline. The earlier BBBBruce/SANA-WM_bidirectional-diffusers repo
-# names the two-stage class — which this build does not register, so startup
-# fails — and carries an 84 GB refiner/ that this path never loads but that
-# omni_base's startup prefetch (allow_patterns=["*"]) downloads anyway. It is
-# kept as the two-stage archive.
+# transformer/diffusion_pytorch_model.safetensors + model_index.json), so this
+# repo is an offline conversion of the NVlabs release into that layout. It holds
+# Stage-1 only — transformer/ + vae/, with model_index.json naming
+# SanaWmPipeline — because startup prefetches the whole model repo
+# (allow_patterns=["*"]); a repo that also carried the refiner would pull tens of
+# GB this path never loads.
 SANA_WM_MODEL_ID = "BBBBruce/SANA-WM_bidirectional-stage1-diffusers"
 
 SANA_WM_STAGE1_DIT_FILE = "transformer/diffusion_pytorch_model.safetensors"
@@ -263,8 +258,9 @@ class SanaWmPipeline(
 
     support_image_input: ClassVar[bool] = True
     color_format: ClassVar[str] = "RGB"
-    # 跳过启动 warmup：通用 dummy 请求只带一张空白图，没有相机位姿也没有动作串，
-    # 必然被 SANA-WM 的请求校验拒掉。首个真实请求负责预热。
+    # Skip the startup warmup: the generic dummy request carries a blank image
+    # with no camera poses and no action string, which SANA-WM's request
+    # validation always rejects. The first real request does the warming.
     dummy_run_num_frames: ClassVar[int] = 0
     _dit_modules: ClassVar[list[str]] = ["transformer"]
     _encoder_modules: ClassVar[list[str]] = ["text_encoder"]
@@ -491,10 +487,10 @@ class SanaWmPipeline(
     ) -> torch.Tensor:
         """Return the first-frame image as ``[1, 3, 1, H, W]`` in ``[-1, 1]``.
 
-        ``VideoProcessor.preprocess`` already covers the PIL / ndarray / tensor
-        cases this used to branch on by hand. ``resample="bicubic"`` keeps the
-        filter PIL's ``Image.resize`` defaulted to; the processor's own default
-        is lanczos, which would move the conditioning latent.
+        ``VideoProcessor.preprocess`` covers the PIL / ndarray / tensor cases.
+        ``resample="bicubic"`` keeps the filter PIL's ``Image.resize`` defaulted
+        to; the processor's own default is lanczos, which would move the
+        conditioning latent.
         """
         import numpy as np
         from diffusers.video_processor import VideoProcessor
@@ -515,8 +511,8 @@ class SanaWmPipeline(
         The LTX-2 VAE (``AutoencoderKLLTX2Video`` in diffusers) ships with
         per-channel ``latents_mean`` and ``latents_std`` tensors that must be
         applied alongside ``scaling_factor`` for the round-trip to be
-        identity. The legacy `* scaling_factor` only path produced
-        decoded videos with a systematic G/B colour shift (pred RGB means
+        identity. Applying `* scaling_factor` alone gives decoded videos a
+        systematic G/B colour shift (pred RGB means
         ~(110, 220, 208) vs ref ~(94, 114, 138)).
 
         Returns the normalised latent in the same dtype as the input.
@@ -564,7 +560,8 @@ class SanaWmPipeline(
             encoded = self.vae.encode(frame)
             first_latent = encoded.latent_dist.mean
             first_latent = self._vae_normalize_latent(first_latent.to(dtype=dtype))
-        # VAE latent may differ from expected spatial size; resize if needed.
+        # The encoder's own rounding can land a pixel off the latent grid the
+        # noise tensor was built on, and the two are concatenated below.
         if first_latent.shape[-2:] != (latent_height, latent_width):
             first_latent = F.interpolate(
                 first_latent.squeeze(2),
@@ -718,7 +715,6 @@ class SanaWmPipeline(
         scheduler.set_timesteps(params.num_inference_steps, device=device)
         timesteps = scheduler.timesteps
 
-        # A.1: first-frame VAE encode — initialize latents from the request image.
         # A missing image means pure noise; a present but unusable one is an
         # error, since falling back to noise would silently drop the
         # conditioning and produce a plausible-looking but wrong video.
