@@ -280,6 +280,8 @@ def test_strip_single_engine_args():
         "tensor_parallel_size": 4,
         "gpu_memory_utilization": 0.9,
         "model": "some/model",
+        "seed": 7,
+        "kv_cache_dtype": "fp8",
         # Parent field that should be kept (allowlisted)
         "worker_extension_cls": "some.Extension",
         # OmniEngineArgs-only / non-engine fields — should pass through
@@ -296,6 +298,8 @@ def test_strip_single_engine_args():
     assert filtered["tensor_parallel_size"] == 4
     assert "gpu_memory_utilization" not in filtered
     assert "model" not in filtered
+    assert "seed" not in filtered
+    assert "kv_cache_dtype" not in filtered
 
     # Stripped — orchestrator-level OmniEngineArgs field
     assert "stage_configs_path" not in filtered
