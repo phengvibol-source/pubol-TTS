@@ -115,7 +115,13 @@ works for these models too -- each component declares its own block container vi
 
 Layerwise offloading keeps only one transformer block on GPU at a time.
 
-As each block completes, the next block is prefetched to GPU while the current block is freed. The pre and forward hooks utilized by layerwise offloading apply a separate CUDA stream (`copy_stream`) to overlap weight transfer with computation, and retain flattened tensors in pinned CPU memory for block parameters re-materialization. Encoders, VAE, and non-block DiT modules (embeddings, norms) always stay on GPU.
+As each block completes, the next block is prefetched to GPU while the current
+block is freed. The pre and forward hooks use a separate CUDA stream
+(`copy_stream`) to overlap weight transfer with computation, and retain
+flattened tensors in pinned CPU memory for block parameter re-materialization.
+By default, supported DiT, text-encoder, and VAE components are selected for
+offload. Components without a model-declared streaming or staging lifecycle
+remain resident for safety.
 
 **Execution Flow:**
 
@@ -150,6 +156,91 @@ vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni --enable-layerwise-offload
 
 # Or image-to-video
 vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni --enable-layerwise-offload
+```
+
+### Choosing which components to offload
+
+`--layerwise-offload-components` follows the SGLang component vocabulary:
+`dit`, `text_encoder`, `image_encoder`, `vae`, `all`, and `default`. Hyphenated
+spellings such as `image-encoder` are normalized to underscores.
+
+For backward compatibility, omitting the option keeps the historical DiT-only
+behavior. The two explicit aliases have different meanings:
+
+- `all` selects every component for which the pipeline declares a safe offload
+  plan.
+- `default` expands to `text_encoder,image_encoder,vae`, matching SGLang's
+  auxiliary-component preset. It is an explicit selector, not the behavior of
+  an omitted option.
+
+| Component | Placement when selected | Placement when omitted |
+|-----------|-------------------------|------------------------|
+| `dit` | Streams model-declared DiT block lists. | DiT remains resident. |
+| `text_encoder` | Streams plan-declared text-encoder block lists, or stages a plan-declared on-demand encoder around its encode phase. | Text encoders remain resident. |
+| `image_encoder` | Streams plan-declared image-encoder block lists, or stages a plan-declared on-demand encoder around its encode phase. | Image encoders remain resident. |
+| `vae` | Stages plan-declared on-demand video/audio VAE components around encode or decode. | VAEs remain resident. |
+
+Component selection is capability-gated by the pipeline's `OffloadPlan`; it
+does not move an arbitrary module to CPU without declared block paths or a safe
+load/offload lifecycle. An auxiliary-only selection that matches no streamable
+or on-demand component fails at startup instead of silently running fully
+resident.
+
+Ordinary layerwise offload accepts any supported subset. Distributed layerwise
+offload requires `dit` or `all`; selected encoders use rank-local layerwise
+hooks and selected VAEs use rank-local staging. Auxiliary components never join
+the DiT weight AllGather group. To select the DiT plus the SGLang auxiliary
+preset, use `dit,default`.
+
+Current model-declared coverage is:
+
+| Model family | `dit` | `text_encoder` | `image_encoder` | `vae` |
+|--------------|-------|----------------|-----------------|-------|
+| MiniMax-H3 | streamed | Qwen3-VL blocks or on-demand staging | n/a | on-demand video/audio VAE staging |
+| Wan2.2 T2V / VACE | streamed | UMT5 `encoder.block` | n/a | resident |
+| Wan2.2 I2V | streamed | UMT5 `encoder.block` | CLIP `vision_model.encoder.layers` | resident |
+| Cosmos3 | UND `language_model.layers` and GEN `gen_layers` are both part of the DiT path | n/a | n/a | resident |
+
+Cosmos3's language model is the understanding half of its transformer, not a
+pipeline text encoder. Selecting `dit` therefore already covers both Cosmos3
+UND and GEN block rings. Its VAE remains resident until the pipeline declares a
+safe phase-boundary lifecycle.
+
+Examples:
+
+```bash
+# MiniMax-H3: maximum declared component coverage.
+vllm serve /path/to/MiniMax-H3/FL2VA --omni \
+  --enable-distributed-layerwise-offload \
+  --dlo-no-use-allgather \
+  --layerwise-offload-components all
+
+# Wan2.2 T2V: stream only the T5 text encoder with ordinary layerwise offload.
+vllm serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --omni \
+  --enable-layerwise-offload \
+  --layerwise-offload-components text_encoder
+
+# Wan2.2 I2V: stream both auxiliary encoders; keep the DiT and VAE resident.
+vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni \
+  --enable-layerwise-offload \
+  --layerwise-offload-components text_encoder,image_encoder
+
+# DLO requires the DiT selector; `default` adds supported auxiliaries.
+vllm serve Wan-AI/Wan2.2-I2V-A14B-Diffusers --omni \
+  --enable-distributed-layerwise-offload \
+  --layerwise-offload-components dit,default
+```
+
+The equivalent Python option is a string or sequence:
+
+```python
+from vllm_omni import Omni
+
+m = Omni(
+    model="Wan-AI/Wan2.2-I2V-A14B-Diffusers",
+    enable_layerwise_offload=True,
+    layerwise_offload_components=["text_encoder", "image_encoder"],
+)
 ```
 
 ### To Support a Model
@@ -252,6 +343,7 @@ m = Omni(
 | Flag | Description | Default |
 |------|-------------|---------|
 | `--enable-distributed-layerwise-offload` | Enable DLO | `false` |
+| `--layerwise-offload-components LIST` | Select component names or `all`/`default`; DLO requires `dit` or `all` | `dit` |
 | `--data-parallel-size N` | Number of DP ranks; DLO weight-sharding group when AllGather is enabled | `1` |
 | `--dlo-use-allgather` | Shard + AllGather (saves CPU, requires concurrent requests) | `true` |
 | `--dlo-no-use-allgather` | Use standard-loader rank-local weights; no DLO sharding or AllGather | `false` |
@@ -284,15 +376,27 @@ from vllm_omni.diffusion.offloader import OffloadPlan
 
 class MyPipeline(nn.Module):
     _dit_modules = ["transformer"]
+    _encoder_modules = ["text_encoder"]
+    _vae_modules = ["vae"]
     _offload_plan = OffloadPlan(
         block_attrs={"transformer": ("blocks",)},
         offload_submodules={"context_encoder": "layers"},
+        encoder_block_attrs={"text_encoder": ("model.layers",)},
+        on_demand_component_paths=frozenset({"text_encoder", "vae"}),
     )
 ```
 
-When not declared, the offloader falls back to `_layerwise_offload_blocks_attrs`
-and heuristic attribute search.  This is backward-compatible — existing models
-work without any changes.
+`block_attrs` and `offload_submodules` describe DiT topology.
+`encoder_block_attrs` maps every supported encoder path to one or more
+`nn.ModuleList` block paths; these blocks use rank-local ordinary layerwise
+hooks. `on_demand_component_paths` lists pipeline components whose forward path
+explicitly loads them to the device and offloads them after use.
+
+When an `OffloadPlan` is not declared, DiT discovery falls back to
+`_layerwise_offload_blocks_attrs` and heuristic attribute search. This preserves
+existing DiT-only support. Component-selective encoder and VAE offload requires
+plan-declared block paths or an on-demand lifecycle; an auxiliary-only request
+without either contract fails at startup.
 
 ### DP Multi-concurrency
 
@@ -376,6 +480,7 @@ reasoner/generator components inside the model forward pass.
 | SoulXSingerPipeline / SoulXSingerSVCPipeline | `Soul-AILab/SoulX-Singer` | `DiffLlama` (`cfm_decoder.model.diff_estimator`) | ✓ | ✓ | - | `"layers"` |
 | BagelPipeline | `ByteDance-Seed/BAGEL-7B-MoT` | `Qwen2MoTModel` | - | ✓ | - | `"layers"`, `"customized modules"` |
 | Cosmos3OmniDiffusersPipeline | `nvidia/Cosmos3-Nano`, `nvidia/Cosmos3-Super` | `Cosmos3VFMTransformer`, `Cosmos3LanguageModel` | ✓ | ✓ | ✓ | `"layers"`, `"gen_layers"` |
+| MiniMaxH3Pipeline | local `MiniMaxAI/MiniMax-H3` FL2VA or Ref2VA partition | `MiniMaxH3DiTModel` | - | ✓ | ✓ | `"blocks"`; encoder `"vision.blocks"`, `"text_model.layers"` |
 
 **Notes:**
 - Model-Level Offloading is expected to be supported by all common diffusion models (DiT and encoders) naturally

@@ -7,6 +7,7 @@ import gc
 import os
 import socket
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,7 +16,12 @@ from torch import nn
 from torch.distributed.tensor import DeviceMesh, DTensor, Replicate
 
 import vllm_omni.diffusion.offloader.layerwise_backend as layerwise_backend_module
-from vllm_omni.diffusion.offloader.layerwise_backend import LayerWiseOffloadBackend, LayerwiseOffloadHook
+from vllm_omni.diffusion.offloader.base import OffloadConfig, OffloadStrategy
+from vllm_omni.diffusion.offloader.layerwise_backend import (
+    LayerWiseOffloadBackend,
+    LayerwiseOffloadHook,
+)
+from vllm_omni.diffusion.offloader.offload_plan import OffloadPlan
 from vllm_omni.platforms import current_omni_platform
 
 pytestmark = [pytest.mark.diffusion, pytest.mark.cpu, pytest.mark.core_model]
@@ -129,6 +135,25 @@ class TestLayerwiseOffloadHook:
         assert not hook.is_materialized
 
 
+def test_layerwise_hook_preserves_packed_stride(patched_offload_runtime):
+    current_block = nn.Linear(2, 2)
+    next_block = nn.Module()
+    expected = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
+    next_block.weight = nn.Parameter(expected.clone(memory_format=torch.preserve_format))
+    hook = LayerwiseOffloadHook(
+        next_block=next_block,
+        device=torch.device("cpu"),
+        stream=DummyStream(),
+        pin_memory=False,
+    )
+
+    hook.initialize_hook(current_block)
+    hook.prefetch_layer(non_blocking=False)
+
+    assert next_block.weight.stride() == expected.stride() == (1, 4)
+    assert torch.equal(next_block.weight, expected)
+
+
 class _DummyBlock(nn.Module):
     def __init__(self):
         super().__init__()
@@ -240,3 +265,351 @@ class TestGetBlocksAttrNames:
         LayerWiseOffloadBackend.set_blocks_attr_names(model, ["new_blocks"])
         assert hasattr(model.__class__, "_layerwise_offload_blocks_attrs")
         assert model.__class__._layerwise_offload_blocks_attrs == ["new_blocks"]
+
+
+class _StagedEncoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.vision = nn.Module()
+        self.vision.blocks = nn.ModuleList([_DummyBlock(), _DummyBlock()])
+        self.text_model = nn.Module()
+        self.text_model.layers = nn.ModuleList([_DummyBlock(), _DummyBlock()])
+        self.load_calls = 0
+        self.offload_calls = 0
+        self.to_calls = 0
+
+    def load_to_device(self):
+        self.load_calls += 1
+
+    def offload_to_cpu(self):
+        self.offload_calls += 1
+        for hook in getattr(self, "_omni_layerwise_hooks", []):
+            hook.offload_layer()
+
+    def to(self, *args, **kwargs):
+        self.to_calls += 1
+        return super().to(*args, **kwargs)
+
+
+class _StagedVAE(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.proj = nn.Linear(2, 2)
+        self.offload_calls = 0
+        self.to_calls = 0
+
+    def offload_to_cpu(self):
+        self.offload_calls += 1
+        return self.to("cpu")
+
+    def to(self, *args, **kwargs):
+        self.to_calls += 1
+        return super().to(*args, **kwargs)
+
+
+class _PlainEncoder(nn.Module):
+    """Standard encoder with no offload-specific lifecycle methods."""
+
+    def __init__(self):
+        super().__init__()
+        self.encoder = nn.Module()
+        self.encoder.block = nn.ModuleList([_DummyBlock(), _DummyBlock()])
+        self.final_norm = nn.Linear(2, 2)
+
+
+class _PlainImageEncoder(nn.Module):
+    """Standard vision encoder using the Hugging Face CLIP module layout."""
+
+    def __init__(self):
+        super().__init__()
+        self.vision_model = nn.Module()
+        self.vision_model.encoder = nn.Module()
+        self.vision_model.encoder.layers = nn.ModuleList([_DummyBlock(), _DummyBlock()])
+        self.final_norm = nn.Linear(2, 2)
+
+
+class _ComponentPipeline(nn.Module):
+    _offload_plan = OffloadPlan(
+        encoder_block_attrs={"text_encoder": ("vision.blocks", "text_model.layers")},
+        on_demand_component_paths=frozenset({"text_encoder", "vae"}),
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.transformer = _SingleBlockModel()
+        self.text_encoder = _StagedEncoder()
+        self.vae = _StagedVAE()
+
+
+class _LegacyComponentPipeline(nn.Module):
+    """Pipeline with DiT block metadata but no auxiliary OffloadPlan."""
+
+    def __init__(self):
+        super().__init__()
+        self.transformer = _SingleBlockModel()
+        self.text_encoder = _StagedEncoder()
+        self.vae = _StagedVAE()
+
+
+class _GenericEncoderPipeline(nn.Module):
+    _offload_plan = OffloadPlan(
+        encoder_block_attrs={"text_encoder": ("encoder.block",)},
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.transformer = _SingleBlockModel()
+        self.text_encoder = _PlainEncoder()
+
+
+class _DualEncoderPipeline(nn.Module):
+    _offload_plan = OffloadPlan(
+        encoder_block_attrs={
+            "text_encoder": ("encoder.block",),
+            "image_encoder": ("vision_model.encoder.layers",),
+        },
+    )
+
+    def __init__(self):
+        super().__init__()
+        self.transformer = _SingleBlockModel()
+        self.text_encoder = _PlainEncoder()
+        self.image_encoder = _PlainImageEncoder()
+
+
+class TestLayerwiseComponentSelection:
+    def test_encoder_only_streams_planned_blocks(self, patched_offload_runtime):
+        pipeline = _ComponentPipeline()
+        backend = LayerWiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.LAYER_WISE,
+                pin_cpu_memory=False,
+                components=frozenset({"text_encoder"}),
+            ),
+            torch.device("cpu"),
+        )
+
+        backend.enable(pipeline)
+
+        assert pipeline.text_encoder._omni_layerwise_enabled
+        assert len(pipeline.text_encoder._omni_layerwise_hooks) == 4
+        assert pipeline.text_encoder.offload_calls == 1
+        assert pipeline.vae.offload_calls == 0
+        assert pipeline.vae.to_calls == 1
+        assert not hasattr(pipeline.transformer.blocks[0], "_hook_registry")
+        assert backend.enabled
+
+        backend.disable()
+        assert not pipeline.text_encoder._omni_layerwise_enabled
+
+    def test_single_gpu_dit_only_keeps_encoder_and_vae_resident(self, patched_offload_runtime):
+        pipeline = _ComponentPipeline()
+        backend = LayerWiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.LAYER_WISE,
+                pin_cpu_memory=False,
+                components=frozenset({"dit"}),
+            ),
+            torch.device("cpu"),
+        )
+
+        backend.enable(pipeline)
+
+        assert not hasattr(pipeline.text_encoder, "_omni_layerwise_enabled")
+        assert pipeline.text_encoder.to_calls == 1
+        assert pipeline.text_encoder.offload_calls == 0
+        assert pipeline.vae.to_calls == 1
+        assert pipeline.vae.offload_calls == 0
+        assert hasattr(pipeline.transformer.blocks[0], "_hook_registry")
+
+        backend.disable()
+
+    def test_encoder_only_requires_streamable_offload_plan(self, patched_offload_runtime):
+        pipeline = nn.Module()
+        pipeline.transformer = _SingleBlockModel()
+        pipeline.text_encoder = _StagedEncoder()
+        backend = LayerWiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.LAYER_WISE,
+                pin_cpu_memory=False,
+                components=frozenset({"text_encoder"}),
+            ),
+            torch.device("cpu"),
+        )
+
+        with pytest.raises(ValueError, match="None of the selected layerwise offload components"):
+            backend.enable(pipeline)
+
+    def test_default_selection_preserves_unplanned_auxiliaries(self, patched_offload_runtime):
+        pipeline = _LegacyComponentPipeline()
+        backend = LayerWiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.LAYER_WISE,
+                pin_cpu_memory=False,
+            ),
+            torch.device("cpu"),
+        )
+
+        backend.enable(pipeline)
+
+        assert hasattr(pipeline.transformer.blocks[0], "_hook_registry")
+        assert not hasattr(pipeline.text_encoder, "_omni_layerwise_enabled")
+        assert pipeline.text_encoder.to_calls == 1
+        assert pipeline.text_encoder.offload_calls == 0
+        assert pipeline.vae.to_calls == 1
+        assert pipeline.vae.offload_calls == 0
+
+        backend.disable()
+
+    def test_image_encoder_selector_does_not_capture_text_encoder(self, patched_offload_runtime):
+        pipeline = _DualEncoderPipeline()
+        backend = LayerWiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.LAYER_WISE,
+                pin_cpu_memory=False,
+                components=frozenset({"image_encoder"}),
+            ),
+            torch.device("cpu"),
+        )
+
+        backend.enable(pipeline)
+
+        assert not hasattr(pipeline.text_encoder, "_omni_layerwise_enabled")
+        assert pipeline.image_encoder._omni_layerwise_enabled
+        assert all(
+            block._hook_registry.get_hook("layerwise_offload") is not None
+            for block in pipeline.image_encoder.vision_model.encoder.layers
+        )
+
+        backend.disable()
+
+    def test_standard_encoder_needs_only_declared_block_paths(self, patched_offload_runtime):
+        pipeline = _GenericEncoderPipeline()
+        backend = LayerWiseOffloadBackend(
+            OffloadConfig(
+                strategy=OffloadStrategy.LAYER_WISE,
+                pin_cpu_memory=False,
+                components=frozenset({"text_encoder"}),
+            ),
+            torch.device("cpu"),
+        )
+
+        backend.enable(pipeline)
+
+        blocks = pipeline.text_encoder.encoder.block
+        assert pipeline.text_encoder._omni_layerwise_enabled
+        assert all(block._hook_registry.get_hook("layerwise_offload") is not None for block in blocks)
+        assert pipeline.text_encoder.final_norm.weight.numel() == 4
+
+        backend.disable()
+
+        assert not pipeline.text_encoder._omni_layerwise_enabled
+        assert all(block._hook_registry.get_hook("layerwise_offload") is None for block in blocks)
+        assert all(block.weight.numel() == 100 for block in blocks)
+
+
+def _offload_od_config(**overrides):
+    values = {
+        "enable_cpu_offload": False,
+        "enable_layerwise_offload": False,
+        "enable_distributed_layerwise_offload": False,
+        "layerwise_offload_components": None,
+        "dlo_use_allgather": True,
+        "dlo_resident_layers": 0,
+        "pin_cpu_memory": True,
+        "parallel_config": None,
+        "model": "/fake/model",
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+class TestLayerwiseComponentConfig:
+    def test_csv_and_sequence_values_are_normalized(self):
+        csv_config = OffloadConfig.from_od_config(
+            _offload_od_config(
+                enable_layerwise_offload=True,
+                layerwise_offload_components="dit, text_encoder",
+            )
+        )
+        sequence_config = OffloadConfig.from_od_config(
+            _offload_od_config(
+                enable_layerwise_offload=True,
+                layerwise_offload_components=["vae", "image-encoder"],
+            )
+        )
+
+        assert csv_config.components == frozenset({"dit", "text_encoder"})
+        assert sequence_config.components == frozenset({"vae", "image_encoder"})
+
+    def test_omitted_selector_preserves_legacy_dit_only_behavior(self):
+        config = OffloadConfig.from_od_config(_offload_od_config(enable_layerwise_offload=True))
+
+        assert config.components == frozenset({"dit"})
+
+    def test_sglang_all_and_default_aliases(self):
+        all_config = OffloadConfig.from_od_config(
+            _offload_od_config(
+                enable_layerwise_offload=True,
+                layerwise_offload_components="all,dit",
+            )
+        )
+        default_config = OffloadConfig.from_od_config(
+            _offload_od_config(
+                enable_layerwise_offload=True,
+                layerwise_offload_components="default",
+            )
+        )
+
+        assert all_config.components == frozenset({"all"})
+        assert default_config.components == frozenset({"text_encoder", "image_encoder", "vae"})
+        assert all_config.offloads("dit")
+        assert all_config.offloads_encoder("mllm")
+        assert default_config.offloads_encoder("text_encoder_2")
+        assert default_config.offloads_encoder("condition_text_encoder")
+        assert default_config.offloads_encoder("image_encoder")
+        assert not default_config.offloads_encoder("vision_encoder")
+
+    def test_unknown_component_is_rejected(self):
+        with pytest.raises(ValueError, match="Unknown layerwise offload"):
+            OffloadConfig.from_od_config(
+                _offload_od_config(
+                    enable_layerwise_offload=True,
+                    layerwise_offload_components="dit,scheduler",
+                )
+            )
+
+    def test_component_filter_requires_layerwise_strategy(self):
+        with pytest.raises(ValueError, match="requires layerwise"):
+            OffloadConfig.from_od_config(_offload_od_config(layerwise_offload_components="text_encoder"))
+
+    def test_distributed_offload_requires_dit(self):
+        with pytest.raises(ValueError, match="requires the 'dit' component"):
+            OffloadConfig.from_od_config(
+                _offload_od_config(
+                    enable_distributed_layerwise_offload=True,
+                    layerwise_offload_components="text_encoder",
+                )
+            )
+
+    def test_distributed_offload_accepts_all(self):
+        config = OffloadConfig.from_od_config(
+            _offload_od_config(
+                enable_distributed_layerwise_offload=True,
+                layerwise_offload_components="all",
+            )
+        )
+
+        assert config.components == frozenset({"all"})
+        assert config.offloads("dit")
+
+    def test_single_gpu_encoder_only_is_allowed(self):
+        config = OffloadConfig.from_od_config(
+            _offload_od_config(
+                enable_layerwise_offload=True,
+                layerwise_offload_components="text_encoder",
+            )
+        )
+
+        assert config.strategy is OffloadStrategy.LAYER_WISE
+        assert config.components == frozenset({"text_encoder"})
