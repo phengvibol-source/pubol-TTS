@@ -549,14 +549,12 @@ def normalize_lingbot_request(
     prompt_fields = _runtime_prompt_fields(prompt_obj)
     sampling = request.sampling_params
     extra_args = dict(sampling.extra_args or {})
-    dimension_fields = {
-        **prompt_fields,
-        **{
-            key: extra_args[key]
-            for key in ("height", "width", "size", "resolution", "ratio")
-            if extra_args.get(key) is not None
-        },
+    extra_dimension_fields = {
+        key: extra_args[key]
+        for key in ("height", "width", "size", "resolution", "ratio")
+        if extra_args.get(key) is not None
     }
+    dimension_fields = extra_dimension_fields or prompt_fields
 
     mode = resolve_lingbot_mode(prompt_obj)
     prompt = caption_from_lingbot_prompt(_prompt_value(prompt_obj))
