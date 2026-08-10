@@ -8,8 +8,7 @@ in ``serving_speech.py``. The serving layer just calls
 :func:`encode_reference_codes` with its generic helpers (the audio resolver and
 the process-wide speaker cache).
 
-Kept import-light (only ``asyncio`` / ``hashlib`` / ``torch`` plus the logger)
-so importing it from the API-server process does not pull the talker/codec.
+It does not import the talker or codec implementations into the API process.
 """
 
 from __future__ import annotations
@@ -37,6 +36,53 @@ def _encode_wav_sync(processor: Any, wav_list: list, sr: int, sr_target: int, n_
     with torch.no_grad():
         codes_list = processor.encode_audios_from_wav([wav], sampling_rate=sr_target, n_vq=n_vq)
     return codes_list[0]
+
+
+def _encode_realtime_wav_sync(codec: Any, wav_list: list, sr: int) -> torch.Tensor:
+    wav = torch.tensor(wav_list, dtype=torch.float32)
+    if wav.dim() == 1:
+        wav = wav.unsqueeze(0)
+    if sr != 24000:
+        import torchaudio
+
+        wav = torchaudio.functional.resample(wav, sr, 24000)
+
+    with torch.no_grad():
+        encoded = codec.batch_encode([wav.squeeze(0)], num_quantizers=16)
+    codes = encoded.audio_codes[:, 0, : int(encoded.audio_codes_lengths[0].item())]
+    return codes.transpose(0, 1).contiguous().to(dtype=torch.int64, device="cpu")
+
+
+async def encode_realtime_reference_codes(
+    ref_str: str,
+    *,
+    codec: Any,
+    resolve_ref_audio: Callable[[str], Awaitable[tuple[list, int]]],
+    speaker_cache: Any,
+    voice_name: str | None = None,
+    voice_created_at: int = 0,
+) -> torch.Tensor:
+    """Encode and cache the 16-channel reference grid for Realtime."""
+    if voice_name:
+        speaker_name = voice_name
+        created_at = int(voice_created_at)
+    else:
+        speaker_name = "ref:" + hashlib.sha1((ref_str or "").encode("utf-8")).hexdigest()
+        created_at = 0
+
+    cache_key = speaker_cache.make_cache_key(
+        speaker_name,
+        model_type="moss_tts_realtime_nq16",
+        created_at=created_at,
+    )
+    cached = speaker_cache.get(cache_key)
+    if cached is not None:
+        return cached["codes"].clone()
+
+    wav_list, sr = await resolve_ref_audio(ref_str)
+    codes = await asyncio.to_thread(_encode_realtime_wav_sync, codec, wav_list, sr)
+    speaker_cache.put(cache_key, {"codes": codes})
+    return codes
 
 
 async def encode_reference_codes(
