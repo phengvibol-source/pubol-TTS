@@ -17,6 +17,15 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
+LINGBOT_CACHE_DIT_QUALITY_CONFIG = {
+    "Fn_compute_blocks": 12,
+    "Bn_compute_blocks": 0,
+    "max_warmup_steps": 8,
+    "max_cached_steps": 8,
+    "residual_diff_threshold": 0.06,
+    "max_continuous_cached_steps": 1,
+}
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate text-to-video with a LingBot-Video checkpoint.")
@@ -34,6 +43,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fps", type=int, default=24)
     parser.add_argument("--output-type", choices=["pt", "np"], default="pt")
     parser.add_argument("--batch-cfg", action="store_true")
+    parser.add_argument(
+        "--cache-backend",
+        choices=["none", "cache_dit"],
+        default="none",
+        help="Enable Cache-DiT for the Base and loaded Refiner transformers.",
+    )
     parser.add_argument(
         "--enable-cpu-offload",
         action="store_true",
@@ -169,6 +184,8 @@ def main() -> None:
             hsdp_shard_size=args.hsdp_shard_size,
             hsdp_replicate_size=args.hsdp_replicate_size,
         ),
+        cache_backend=args.cache_backend,
+        cache_config=(LINGBOT_CACHE_DIT_QUALITY_CONFIG if args.cache_backend == "cache_dit" else None),
         enable_cpu_offload=args.enable_cpu_offload,
         enable_diffusion_pipeline_profiler=args.enable_diffusion_pipeline_profiler,
         enforce_eager=args.enforce_eager,
