@@ -961,6 +961,7 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
         scheduled_seq_len: int,
     ) -> dict[str, object]:
         payload: dict[str, object] = {}
+        req_hidden_states = None
         if not audio_sparse_output:
             if req_hidden_states_cpu is not None and combined_hidden_states is None:
                 req_hidden_states = req_hidden_states_cpu[rid]
@@ -972,8 +973,6 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
                     start,
                     end,
                 )
-            if req_hidden_states is not None:
-                payload["hidden"] = req_hidden_states
 
         mm_payload = self._build_omni_mm_payload(
             combined_multimodal_outputs=combined_multimodal_outputs,
@@ -987,6 +986,25 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
             hidden_seq_len=hidden_seq_len,
             scheduled_seq_len=scheduled_seq_len,
         )
+
+        # Prepend per-layer HS restored from LMCache on a KV-cache hit so the
+        # talker sees the full prefix. Audio-sparse outputs skip the hidden tap
+        # entirely, so the prepend is gated on the same flag.
+        restored_mm = getattr(self, "_restored_mm", None)
+        if not audio_sparse_output and restored_mm and rid in restored_mm:
+            for layer_key, prefix_tensor in restored_mm.pop(rid).items():
+                if layer_key == "hidden":
+                    if req_hidden_states is not None:
+                        req_hidden_states = torch.cat([prefix_tensor, req_hidden_states], dim=0)
+                else:
+                    current = mm_payload.get(layer_key)
+                    if current is not None and isinstance(current, torch.Tensor):
+                        mm_payload[layer_key] = torch.cat([prefix_tensor, current], dim=0)
+                    else:
+                        mm_payload[layer_key] = prefix_tensor
+
+        if not audio_sparse_output and req_hidden_states is not None:
+            payload["hidden"] = req_hidden_states
         payload.update(mm_payload)
         return payload
 
@@ -1327,6 +1345,9 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
                     defer_finalize=defer_kv_connector_finalize,
                 ) as kv_connector_output,
             ):
+                # Restore HS from LMCache after KV load (start_load_kv already ran)
+                self._maybe_restore_hs_from_lmcache(scheduler_output)
+
                 model_output = self._model_forward(
                     input_ids=input_ids,
                     positions=positions,
@@ -1381,6 +1402,14 @@ class GPUARModelRunner(OmniGPUModelRunner, OmniConnectorModelRunnerMixin):
                     num_tokens_padded=num_tokens_padded,
                     skip_mm_cache_keys=self._deferred_prefix_cache_mm_keys(),
                 )
+
+            # Store multimodal HS (layers "0", "24") + last layer to LMCache
+            self._maybe_store_hs_to_lmcache(
+                hidden_states,
+                multimodal_outputs,
+                num_tokens_unpadded,
+                scheduler_output,
+            )
 
             if not self.broadcast_pp_output:
                 # Common case.

@@ -522,6 +522,7 @@ class OmniARScheduler(OmniSchedulerMixin, VLLMScheduler):
             for request in failed_requests:
                 self.chunk_transfer_adapter.cleanup_receiver(request.request_id)
 
+        # [Omni] Cleanup KV-transfer tracking for finished/preempted requests.
         self._cleanup_kv_tracking(req.request_id for req in stopped_running_reqs | stopped_preempted_reqs)
 
         # KV Connector: update state for finished KV Transfers.

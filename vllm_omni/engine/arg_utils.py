@@ -113,6 +113,63 @@ def register_omni_models_to_vllm():
     import vllm_omni.reasoning  # noqa: F401
 
 
+def _build_lmcache_connector_config(lmcache_config: dict) -> dict:
+    """Build a single LMCacheConnectorV1 config from omni_kv_config."""
+    lmcache_extra: dict = {}
+    if isinstance(lmcache_config, dict):
+        for key, value in lmcache_config.items():
+            prefixed = key if key.startswith("lmcache.") else f"lmcache.{key}"
+            lmcache_extra[prefixed] = value
+    # Omni stages need hidden states alongside KV; enable by default so the
+    # HiddenStateStore is created. User can override via lmcache_config.
+    lmcache_extra.setdefault("lmcache.enable_hidden_state_cache", True)
+    return {
+        "kv_connector": "LMCacheConnectorV1",
+        "kv_role": "kv_both",
+        "kv_connector_extra_config": lmcache_extra,
+    }
+
+
+def _set_lmcache_env(args: "OmniEngineArgs") -> None:
+    """Set LMCACHE_CONFIG_FILE env var from omni_kv_config if present."""
+    if not args.omni_kv_config:
+        return
+    kv_store = args.omni_kv_config.get("kv_store_config", {}) if isinstance(args.omni_kv_config, dict) else {}
+    lmcache_config = kv_store.get("lmcache_config")
+    if isinstance(lmcache_config, dict):
+        config_file = lmcache_config.get("config_file")
+        if config_file and isinstance(config_file, str) and config_file.strip():
+            os.environ["LMCACHE_CONFIG_FILE"] = config_file.strip()
+
+
+def _map_offload_config(args: "OmniEngineArgs") -> None:
+    """Map omni_kv_config to vLLM's KV transfer infrastructure."""
+    if not args.omni_kv_config:
+        return
+    kv_store = args.omni_kv_config.get("kv_store_config", {}) if isinstance(args.omni_kv_config, dict) else {}
+
+    lmcache_config = kv_store.get("lmcache_config")
+
+    if lmcache_config:
+        # LMCacheConnectorV1 only (OffloadingConnector removed due to
+        # per-step CPU overhead; LMCache handles CPU KV offloading).
+        entry = _build_lmcache_connector_config(lmcache_config)
+
+        from vllm.config.kv_transfer import KVTransferConfig
+
+        kv_role = kv_store.get("kv_role", "kv_both")
+        args.kv_transfer_config = KVTransferConfig(
+            kv_connector=entry["kv_connector"],
+            kv_connector_extra_config=entry.get("kv_connector_extra_config", {}),
+            kv_role=kv_role,
+        )
+
+        logger.info(
+            "[Omni] kv_transfer_config: kv_connector=%s",
+            args.kv_transfer_config.kv_connector,
+        )
+
+
 @dataclass
 class OmniEngineArgs(EngineArgs):
     """Engine arguments for omni models, extending base EngineArgs.
@@ -223,6 +280,8 @@ class OmniEngineArgs(EngineArgs):
             elif self.worker_type == "generation":
                 self.worker_cls = current_omni_platform.get_omni_generation_worker_cls()
         load_omni_general_plugins()
+        _map_offload_config(self)
+        _set_lmcache_env(self)
         super().__post_init__()
 
     def _ensure_omni_models_registered(self):
