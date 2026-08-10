@@ -20,6 +20,7 @@ from vllm_omni.diffusion.cache.cachedit import CacheDiTAdapterConfig, CacheDiTBa
 from vllm_omni.diffusion.data import DiffusionCacheConfig
 from vllm_omni.diffusion.models.cosmos3.transformer_cosmos3 import Cosmos3VFMTransformer
 from vllm_omni.diffusion.models.helios.helios_transformer import HeliosTransformer3DModel
+from vllm_omni.diffusion.models.lingbot_video import LingBotVideoTransformer3DModel
 from vllm_omni.diffusion.models.longcat_image.longcat_image_transformer import LongCatImageTransformer2DModel
 from vllm_omni.diffusion.models.ltx2.ltx2_transformer import LTX2VideoTransformer3DModel
 from vllm_omni.platforms import current_omni_platform
@@ -40,6 +41,7 @@ SEPARATE_CFG_TRANSFORMERS = [
     HeliosTransformer3DModel,
     LongCatImageTransformer2DModel,
     Cosmos3VFMTransformer,
+    LingBotVideoTransformer3DModel,
 ]
 
 SAMPLE_CACHE_CONFIG = DiffusionCacheConfig()
@@ -55,6 +57,7 @@ def test_custom_cache_dit_enablers_are_registered_explicitly():
         "Cosmos3OmniDiffusersPipeline": cd_model_specific.enable_cache_for_cosmos3,
         "Cosmos3OmniPipeline": cd_model_specific.enable_cache_for_cosmos3,
         "Krea2Pipeline": cd_model_specific.enable_cache_for_krea2,
+        "LingBotVideoPipeline": cd_model_specific.enable_cache_for_lingbot_video,
     }
 
     with patch.dict(cd_backend.CUSTOM_DIT_ENABLERS, {}, clear=True):
@@ -227,42 +230,45 @@ def test_ltx2_cache_dit_receives_audio_as_encoder(init_fake_tp_group):
     pipeline.transformer = model
     backend = CacheDiTBackend(DiffusionCacheConfig())
     backend.enable(pipeline)
-    backend.refresh(pipeline, num_inference_steps=5)
+    try:
+        backend.refresh(pipeline, num_inference_steps=5)
 
-    # Wrap call_Fn_blocks in CacheDiT so that we can verify the
-    # hidden/encoder states are what we expect them to be
-    captured = {}
-    original = CachedBlocks_Pattern_0_1_2.call_Fn_blocks
+        # Wrap call_Fn_blocks in CacheDiT so that we can verify the
+        # hidden/encoder states are what we expect them to be
+        captured = {}
+        original = CachedBlocks_Pattern_0_1_2.call_Fn_blocks
 
-    def call_Fn_blocks_and_capture(self, hidden_states, encoder_hidden_states, *a, **kw):
-        captured["hidden_states"] = hidden_states
-        captured["encoder_hidden_states"] = encoder_hidden_states
-        return original(self, hidden_states, encoder_hidden_states, *a, **kw)
+        def call_Fn_blocks_and_capture(self, hidden_states, encoder_hidden_states, *a, **kw):
+            captured["hidden_states"] = hidden_states
+            captured["encoder_hidden_states"] = encoder_hidden_states
+            return original(self, hidden_states, encoder_hidden_states, *a, **kw)
 
-    # Also, map projections to identity so that we can just check
-    # the captured tensors directly instead of having to reproject
-    identity = torch.nn.Identity()
-    with (
-        patch.object(model, "proj_in", identity),
-        patch.object(model, "audio_proj_in", identity),
-        patch.object(CachedBlocks_Pattern_0_1_2, "call_Fn_blocks", call_Fn_blocks_and_capture),
-        torch.no_grad(),
-    ):
-        model(
-            hidden_states=video_in,
-            audio_hidden_states=audio_in,
-            encoder_hidden_states=text_in,
-            audio_encoder_hidden_states=audio_text_in,
-            timestep=torch.tensor([[1000.0] * seq_len]),
-            num_frames=1,
-            height=2,
-            width=2,
-            audio_num_frames=seq_len,
-        )
+        # Also, map projections to identity so that we can just check
+        # the captured tensors directly instead of having to reproject
+        identity = torch.nn.Identity()
+        with (
+            patch.object(model, "proj_in", identity),
+            patch.object(model, "audio_proj_in", identity),
+            patch.object(CachedBlocks_Pattern_0_1_2, "call_Fn_blocks", call_Fn_blocks_and_capture),
+            torch.no_grad(),
+        ):
+            model(
+                hidden_states=video_in,
+                audio_hidden_states=audio_in,
+                encoder_hidden_states=text_in,
+                audio_encoder_hidden_states=audio_text_in,
+                timestep=torch.tensor([[1000.0] * seq_len]),
+                num_frames=1,
+                height=2,
+                width=2,
+                audio_num_frames=seq_len,
+            )
 
-    # Pattern_0 maps (hidden_states, encoder_hidden_states) to (video, audio)
-    assert torch.equal(captured["hidden_states"], video_in)
-    assert torch.equal(captured["encoder_hidden_states"], audio_in)
+        # Pattern_0 maps (hidden_states, encoder_hidden_states) to (video, audio)
+        assert torch.equal(captured["hidden_states"], video_in)
+        assert torch.equal(captured["encoder_hidden_states"], audio_in)
+    finally:
+        backend.disable(pipeline)
 
 
 def test_summary_with_no_transformer_is_nonfatal():
