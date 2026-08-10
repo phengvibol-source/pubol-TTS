@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import time
 from pathlib import Path
 from typing import Any
@@ -17,13 +18,17 @@ from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 from vllm_omni.outputs import OmniRequestOutput
 from vllm_omni.platforms import current_omni_platform
 
-LINGBOT_CACHE_DIT_QUALITY_CONFIG = {
-    "Fn_compute_blocks": 12,
+LINGBOT_CACHE_DIT_BALANCED_CONFIG = {
+    "Fn_compute_blocks": 4,
     "Bn_compute_blocks": 0,
     "max_warmup_steps": 8,
-    "max_cached_steps": 8,
-    "residual_diff_threshold": 0.06,
+    "max_cached_steps": 16,
+    "residual_diff_threshold": 0.12,
     "max_continuous_cached_steps": 1,
+    "enable_taylorseer": False,
+    "taylorseer_order": 1,
+    "scm_steps_mask_policy": "medium",
+    "scm_steps_policy": "dynamic",
 }
 
 
@@ -31,6 +36,12 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Generate text-to-video with a LingBot-Video checkpoint.")
     parser.add_argument("--model", default="robbyant/lingbot-video-dense-1.3b")
     parser.add_argument("--prompt", default="a robotic arm picks up a red block")
+    parser.add_argument(
+        "--prompt-json",
+        type=Path,
+        default=None,
+        help="Structured T2V prompt JSON; overrides --prompt.",
+    )
     parser.add_argument("--negative-prompt", default=None)
     parser.add_argument("--output", default="lingbot_video_output.mp4")
     parser.add_argument("--height", type=int, default=192)
@@ -185,14 +196,20 @@ def main() -> None:
             hsdp_replicate_size=args.hsdp_replicate_size,
         ),
         cache_backend=args.cache_backend,
-        cache_config=(LINGBOT_CACHE_DIT_QUALITY_CONFIG if args.cache_backend == "cache_dit" else None),
+        cache_config=(LINGBOT_CACHE_DIT_BALANCED_CONFIG if args.cache_backend == "cache_dit" else None),
         enable_cpu_offload=args.enable_cpu_offload,
         enable_diffusion_pipeline_profiler=args.enable_diffusion_pipeline_profiler,
         enforce_eager=args.enforce_eager,
     )
 
+    prompt_value: Any = args.prompt
+    if args.prompt_json is not None:
+        prompt_value = json.loads(args.prompt_json.read_text())
+        if not isinstance(prompt_value, dict):
+            raise ValueError("--prompt-json must contain one structured prompt object")
+
     prompt: dict[str, Any] = {
-        "prompt": args.prompt,
+        "prompt": prompt_value,
         "modalities": ["video"],
         "num_frames": args.num_frames,
         "fps": args.fps,
