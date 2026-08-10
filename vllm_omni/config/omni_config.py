@@ -36,6 +36,7 @@ from vllm_omni.config.stage_config import (
     _select_processor_funcs,
     build_stage_runtime_overrides,
     load_deploy_config,
+    validate_async_chunk_timeout_s,
 )
 from vllm_omni.diffusion.diffusion_kv.config import DiffusionKVCacheMode
 
@@ -95,6 +96,7 @@ class _ModelEngineOverrides(TypedDict, total=False):
     hf_overrides: Any
     limit_mm_per_prompt: dict[str, Any]
     active_stream_window: int
+    async_chunk_timeout_s: float
     enable_sleep_mode: bool
     subtalker_sampling_params: dict[str, Any]
     has_sampling_extra_args: bool
@@ -323,6 +325,9 @@ class OmniStageModelConfig:
     hf_overrides: Any = None
     limit_mm_per_prompt: dict[str, Any] | None = None
     active_stream_window: int = Field(default=0, ge=0)
+    # ``None`` waits indefinitely. ``allow_inf_nan=False`` is what rejects
+    # NaN/inf: ``gt=0`` alone lets both through (NaN compares false, inf true).
+    async_chunk_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     duplex_max_sessions: int = Field(default=1, ge=1)
     enable_sleep_mode: bool = False
     default_sampling_params: dict[str, Any] | None = None
@@ -1533,6 +1538,16 @@ class VllmOmniConfig:
                 setattr(deploy, name, _copy_value(cli_overrides[name]))
 
         deploy = _apply_platform_overrides(deploy)
+        # DO NOT DELETE AS REDUNDANT. The ``setattr`` loop and
+        # ``_apply_platform_overrides`` run after ``__post_init__``, and the
+        # field's ``Field(gt=0, ...)`` only fires at construction (no
+        # ``validate_assignment`` in ``vllm_omni/``), so this is the only check.
+        if deploy.async_chunk_timeout_s is not None:
+            from_cli = cli_overrides.get("async_chunk_timeout_s") is not None
+            validate_async_chunk_timeout_s(
+                deploy.async_chunk_timeout_s,
+                source="--async-chunk-timeout-s" if from_cli else "async_chunk_timeout_s",
+            )
         if len(pipeline_cfg.stages) <= 1:
             deploy.async_chunk = False
         _validate_async_chunk_support(pipeline_cfg, deploy)

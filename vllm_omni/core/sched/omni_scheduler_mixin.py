@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import time
 from collections.abc import Iterable
@@ -148,6 +149,8 @@ class OmniSchedulerMixin:
                 self.running,
                 scheduler_requests=self.requests,
             )
+            timed_out_ids = self.chunk_transfer_adapter.collect_timed_out_request_ids(self._get_async_chunk_timeout_s())
+            self._finish_timed_out_chunk_requests(timed_out_ids)
 
     def _restore_omni_wait_queues(self) -> None:
         """Restore requests temporarily parked by Omni input gates."""
@@ -440,6 +443,65 @@ class OmniSchedulerMixin:
             return None
         self._last_stats_time = now
         return super().make_stats(*args, **kwargs)
+
+    def _get_async_chunk_timeout_s(self) -> float:
+        """Resolve the async-chunk wait timeout; ``0.0`` means "no timeout".
+
+        NaN is normalized rather than passed through: it would make every
+        ``elapsed > timeout`` check false and silently disarm the guard.
+        """
+        model_config = self.vllm_config.model_config
+        timeout_s = getattr(model_config, "async_chunk_timeout_s", None)
+        if timeout_s is None:
+            return 0.0
+        timeout_s = float(timeout_s)
+        if not math.isfinite(timeout_s) or timeout_s <= 0:
+            # Deduped: this runs every ``schedule()`` tick. Holds the last
+            # value, not a set, so a changed value warns again. Keyed on repr
+            # because ``nan != nan`` would re-warn every tick.
+            seen_key = repr(timeout_s)
+            if getattr(self, "_warned_unarmable_chunk_timeout", None) != seen_key:
+                self._warned_unarmable_chunk_timeout = seen_key
+                logger.warning(
+                    "async_chunk_timeout_s=%r is not armable (must be finite and > 0); treating it as no timeout",
+                    timeout_s,
+                )
+            return 0.0
+        return timeout_s
+
+    def _finish_timed_out_chunk_requests(self, timed_out_ids: set[str]) -> None:
+        """Fail requests that waited too long for upstream async chunks."""
+        if not timed_out_ids:
+            return
+
+        timed_out_requests: list[Request] = [
+            request for req_id in sorted(timed_out_ids) if (request := self.requests.get(req_id)) is not None
+        ]
+        if not timed_out_requests:
+            return
+
+        timed_out_id_set = {request.request_id for request in timed_out_requests}
+        try:
+            self.waiting.remove_requests(timed_out_requests)
+        except Exception:
+            self.waiting.remove_requests(timed_out_id_set)
+
+        timed_out_object_ids = {id(request) for request in timed_out_requests}
+        self.running = [request for request in self.running if id(request) not in timed_out_object_ids]
+
+        self.finish_requests(timed_out_id_set, RequestStatus.FINISHED_ERROR)
+
+        chunk_transfer_adapter: Any = getattr(self, "chunk_transfer_adapter", None)
+        if chunk_transfer_adapter is not None:
+            # BEFORE ``cleanup_receiver``, which pops ``request_ids_mapping``:
+            # afterwards the external id falls back to the internal one and any
+            # middle stage reclaims the wrong key. ``getattr`` because
+            # ``OmniTransferAdapterBase`` does not declare the hook.
+            retire_sender = getattr(chunk_transfer_adapter, "retire_sender", None)
+            for request in timed_out_requests:
+                if retire_sender is not None:
+                    retire_sender(request.request_id)
+                chunk_transfer_adapter.cleanup_receiver(request.request_id)
 
     def _realign_request_status_to_queues(
         self,

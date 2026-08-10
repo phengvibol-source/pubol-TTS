@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 import re
 import warnings
 from collections.abc import Callable
@@ -477,6 +478,7 @@ class DeployConfig:
     session_mode: str = "turn"
     # Stage-1 active stream slots; 0 preserves legacy all-stream cycling.
     active_stream_window: int = 0
+    async_chunk_timeout_s: float | None = None
     duplex_session: DuplexSessionRuntimeConfig = field(default_factory=DuplexSessionRuntimeConfig)
     connectors: dict[str, Any] | None = None
     edges: list[dict[str, Any]] | None = None
@@ -495,6 +497,30 @@ class DeployConfig:
     data_parallel_size: int | None = None
     pipeline_parallel_size: int | None = None
     custom_voice_dir: str | None = None
+
+    def __post_init__(self) -> None:
+        validate_async_chunk_timeout_s(self.async_chunk_timeout_s)
+
+
+def validate_async_chunk_timeout_s(value: float | None, source: str = "async_chunk_timeout_s") -> None:
+    """Reject values that look armed but never fire.
+
+    ``None`` waits indefinitely on purpose. ``<= 0`` is read as "no timeout" by
+    the collector, and NaN never compares greater than the elapsed wait.
+
+    Coerces first so both paths raise ``ValueError``: an unconverted YAML
+    string would make ``math.isfinite`` raise ``TypeError`` instead.
+    """
+    if value is None:
+        return
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{source} must be a finite number or null, got {value!r}") from None
+    if not math.isfinite(numeric):
+        raise ValueError(f"{source} must be a finite number or null, got {value!r}")
+    if numeric <= 0:
+        raise ValueError(f"{source} must be positive or null, got {value!r}")
 
 
 _STAGE_RESERVED_KEYS = frozenset(
@@ -669,6 +695,7 @@ def load_deploy_config(path: str | Path) -> DeployConfig:
         "async_chunk": raw_dict.get("async_chunk", True),
         "session_mode": raw_dict.get("session_mode", "turn"),
         "active_stream_window": int(raw_dict.get("active_stream_window", 0) or 0),
+        "async_chunk_timeout_s": raw_dict.get("async_chunk_timeout_s", None),
         "duplex_session": DuplexSessionRuntimeConfig(**(raw_dict.get("duplex_session") or {})),
         "connectors": raw_dict.get("connectors", None),
         "edges": raw_dict.get("edges", None),
@@ -812,6 +839,7 @@ _PIPELINE_WIDE_ENGINE_FIELDS: tuple[str, ...] = (
     "pipeline_parallel_size",
     "active_stream_window",
     "custom_voice_dir",
+    "async_chunk_timeout_s",
 )
 PIPELINE_WIDE_ENGINE_FIELDS = _PIPELINE_WIDE_ENGINE_FIELDS
 

@@ -9,6 +9,7 @@ from vllm.engine.arg_utils import AsyncEngineArgs, EngineArgs
 from vllm.logger import init_logger
 
 from vllm_omni.config import OmniModelConfig
+from vllm_omni.config.stage_config import validate_async_chunk_timeout_s
 from vllm_omni.outputs.output_modality import OutputModality
 from vllm_omni.platforms import current_omni_platform
 from vllm_omni.plugins import load_omni_general_plugins
@@ -139,6 +140,9 @@ class OmniEngineArgs(EngineArgs):
             If None, default processing is used.
         stage_connector_spec: Extra configuration for stage connector
         async_chunk: If set to True, perform async chunk
+        async_chunk_timeout_s: Optional max seconds a downstream stage waits
+            for an async chunk before failing the request. Unset disables
+            timeout handling and preserves the previous behavior.
         worker_type: Model Type, e.g., "ar" or "generation"
         task_type: Model-defined startup task type. Consumers validate the
             supported values and decide whether it selects request behavior,
@@ -174,6 +178,7 @@ class OmniEngineArgs(EngineArgs):
     # Must be declared here so engine_args dict propagation does not silently
     # drop the value when constructing OmniEngineArgs from kwargs.
     active_stream_window: int = 0
+    async_chunk_timeout_s: float | None = None
     # Engine admission is the single source of truth for per-stage pools of
     # model-owned streaming state (codec, decoder, and similar resources).
     duplex_max_sessions: int = 1
@@ -222,6 +227,12 @@ class OmniEngineArgs(EngineArgs):
                 self.worker_cls = current_omni_platform.get_omni_ar_worker_cls()
             elif self.worker_type == "generation":
                 self.worker_cls = current_omni_platform.get_omni_generation_worker_cls()
+        # Last gate before OmniStageModelConfig: the legacy path merges
+        # ``engine_extras`` / ``stage_N_*`` in as raw dict keys that skipped
+        # DeployConfig.__post_init__. Normalized so downstream sees a number.
+        if self.async_chunk_timeout_s is not None:
+            validate_async_chunk_timeout_s(self.async_chunk_timeout_s)
+            self.async_chunk_timeout_s = float(self.async_chunk_timeout_s)
         load_omni_general_plugins()
         super().__post_init__()
 
@@ -358,6 +369,7 @@ class OmniEngineArgs(EngineArgs):
             async_chunk=self.async_chunk,
             retains_state_across_chunks=self.retains_state_across_chunks,
             active_stream_window=self.active_stream_window,
+            async_chunk_timeout_s=self.async_chunk_timeout_s,
             duplex_max_sessions=self.duplex_max_sessions,
             model_stage=self.model_stage,
             model_arch=self.model_arch,
