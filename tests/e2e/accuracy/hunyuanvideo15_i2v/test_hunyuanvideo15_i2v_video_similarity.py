@@ -6,12 +6,12 @@ import sys
 from pathlib import Path
 
 import pytest
-import torch
 
 from tests.e2e.accuracy.helpers import (
     assert_video_metadata,
     assert_video_similarity_metrics,
     build_online_image_reference,
+    is_npu_available,
     materialize_image_source,
     probe_binary,
     probe_video,
@@ -44,6 +44,7 @@ FLOW_SHIFT = 5.0
 SEED = 42
 SSIM_THRESHOLD = 0.94
 PSNR_THRESHOLD = 28.0
+
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 WORKSPACE_ROOT = REPO_ROOT.parent
@@ -102,7 +103,7 @@ def _offline_image_source(image_source: str) -> str:
 
 
 def _build_offline_command(*, image_source: str, output_path: Path) -> list[str]:
-    return [
+    cmd = [
         sys.executable,
         str(RUNNER_PATH),
         "--model",
@@ -128,9 +129,21 @@ def _build_offline_command(*, image_source: str, output_path: Path) -> list[str]
         "--seed",
         str(SEED),
         "--enforce-eager",
-        "--output",
-        str(output_path),
     ]
+
+    # Add parallel args only on NPU (detected via torch_npu availability)
+    if is_npu_available():
+        cmd.extend(
+            [
+                "--tensor-parallel-size",
+                "2",
+                "--vae-patch-parallel-size",
+                "2",
+            ]
+        )
+
+    cmd.extend(["--output", str(output_path)])
+    return cmd
 
 
 def _generate_offline_video(*, image_source: str) -> Path:
@@ -180,13 +193,10 @@ def _generate_online_video(
 
 
 @pytest.mark.benchmark
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards={"cuda": 1, "npu": 2})
 def test_hunyuanvideo15_i2v_diffusers_offline_generates_video(
     hunyuanvideo15_i2v_image_source: str | None,
 ) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("HunyuanVideo-1.5 I2V offline accuracy test requires CUDA.")
-
     probe_binary("ffprobe")
     if not RUNNER_PATH.exists():
         raise AssertionError(f"Offline runner does not exist: {RUNNER_PATH}")
@@ -200,7 +210,7 @@ def test_hunyuanvideo15_i2v_diffusers_offline_generates_video(
 
 
 @pytest.mark.benchmark
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards={"cuda": 1, "npu": 2})
 @pytest.mark.parametrize("omni_server", SERVER_CASES, indirect=True)
 def test_hunyuanvideo15_i2v_online_serving_generates_video(
     omni_server,
@@ -208,9 +218,6 @@ def test_hunyuanvideo15_i2v_online_serving_generates_video(
     hunyuanvideo15_i2v_image_source: str | None,
     hunyuanvideo15_online_timeout_seconds: int,
 ) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("HunyuanVideo-1.5 I2V online accuracy test requires CUDA.")
-
     probe_binary("ffprobe")
     image_source = _resolve_image_source(hunyuanvideo15_i2v_image_source)
     validate_image_source(image_source)
@@ -226,13 +233,10 @@ def test_hunyuanvideo15_i2v_online_serving_generates_video(
 
 
 @pytest.mark.benchmark
-@hardware_test(res={"cuda": "H100"}, num_cards=1)
+@hardware_test(res={"cuda": "H100", "npu": "A3"}, num_cards={"cuda": 1, "npu": 2})
 def test_hunyuanvideo15_i2v_serving_matches_offline_video_similarity(
     hunyuanvideo15_i2v_image_source: str | None,
 ) -> None:
-    if not torch.cuda.is_available():
-        pytest.skip("HunyuanVideo-1.5 I2V video similarity test requires CUDA.")
-
     probe_binary("ffmpeg")
     probe_binary("ffprobe")
     image_source = _resolve_image_source(hunyuanvideo15_i2v_image_source)
