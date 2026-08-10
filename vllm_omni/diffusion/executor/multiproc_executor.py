@@ -859,42 +859,44 @@ class MultiprocDiffusionExecutor(DiffusionExecutor):
                             per_req_result = DiffusionOutput(error=msg.error)
                         else:
                             per_req_result = DiffusionOutput(error="No output result for batch request")
-                        fut: concurrent.futures.Future = concurrent.futures.Future()
-                        fut.set_result(per_req_result)
                         with self._futures_lock:
                             pending = self._output_futures.pop(per_req_id, None)
-                            if pending is not None and not pending.done():
-                                pending.set_result(per_req_result)
+                            if pending is not None:
+                                if not pending.done():
+                                    try:
+                                        pending.set_result(per_req_result)
+                                    except concurrent.futures.InvalidStateError:
+                                        pass
                             else:
+                                fut: concurrent.futures.Future = concurrent.futures.Future()
+                                fut.set_result(per_req_result)
                                 self._completed_outputs[per_req_id] = fut
                 else:
+                    completion_error: Exception | None = RuntimeError(msg.error) if msg.error else None
+                    if completion_error is None:
+                        try:
+                            unpack_diffusion_output_shm(msg.output)
+                        except Exception as e:
+                            logger.exception("SHM unpack failed in result pump")
+                            completion_error = e
                     with self._futures_lock:
                         fut = self._output_futures.pop(batch_id, None) if batch_id else None
-                    if fut is not None and not fut.done():
-                        if msg.error:
-                            fut.set_exception(RuntimeError(msg.error))
-                        else:
-                            try:
-                                unpack_diffusion_output_shm(msg.output)
-                            except Exception as e:
-                                logger.exception("SHM unpack failed in result pump")
-                                fut.set_exception(e)
-                                continue
-                            fut.set_result(msg.output)
-                    elif batch_id:
-                        fut = concurrent.futures.Future()
-                        if msg.error:
-                            fut.set_exception(RuntimeError(msg.error))
-                        else:
-                            try:
-                                unpack_diffusion_output_shm(msg.output)
-                            except Exception as e:
-                                logger.exception("SHM unpack failed in result pump (cached)")
-                                fut.set_exception(e)
+                        if fut is None and batch_id:
+                            completed_fut: concurrent.futures.Future = concurrent.futures.Future()
+                            if completion_error is not None:
+                                completed_fut.set_exception(completion_error)
                             else:
-                                fut.set_result(msg.output)
-                        with self._futures_lock:
-                            self._completed_outputs[batch_id] = fut
+                                completed_fut.set_result(msg.output)
+                            self._completed_outputs[batch_id] = completed_fut
+                    if fut is not None:
+                        if not fut.done():
+                            try:
+                                if completion_error is not None:
+                                    fut.set_exception(completion_error)
+                                else:
+                                    fut.set_result(msg.output)
+                            except concurrent.futures.InvalidStateError:
+                                pass
 
     def _next_rpc_id(self) -> str:
         with self._rpc_id_lock:

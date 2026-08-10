@@ -11,6 +11,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from vllm_omni.diffusion.data import AsyncDiffusionOutput, AsyncOutputKind, DiffusionOutput
+from vllm_omni.diffusion.worker.utils import BatchRunnerOutput, RunnerOutput
 
 pytestmark = [pytest.mark.core_model, pytest.mark.cpu]
 
@@ -66,7 +67,7 @@ def _feed_one_msg_to_pump(executor, msg):
 @pytest.fixture(autouse=True)
 def _mock_unpack(mocker):
     """Real _result_pump calls unpack_diffusion_output_shm; mock it away."""
-    mocker.patch(
+    yield mocker.patch(
         "vllm_omni.diffusion.executor.multiproc_executor.unpack_diffusion_output_shm",
     )
 
@@ -264,6 +265,111 @@ class TestResultPumpDispatch:
         fut = executor.wait_output_ready(async_output_id)
         assert fut.done()
         assert fut.result(timeout=1.0) is output
+
+    def test_output_ready_drops_result_for_cancelled_future(self, _mock_unpack):
+        executor = _make_executor()
+        async_output_id = "abc123"
+        fut = executor.wait_output_ready(async_output_id)
+        assert fut.cancel()
+        output = DiffusionOutput(output="late")
+
+        msg = AsyncDiffusionOutput(
+            kind=AsyncOutputKind.OUTPUT_READY,
+            async_output_id=async_output_id,
+            output=output,
+        )
+        _feed_one_msg_to_pump(executor, msg)
+
+        _mock_unpack.assert_called_once_with(output)
+        assert async_output_id not in executor._completed_outputs
+
+    def test_batch_output_drops_cancelled_future_and_resolves_active_future(self):
+        executor = _make_executor()
+        batch_id = "batch"
+        cancelled_id = "cancelled"
+        active_id = "active"
+        with executor._futures_lock:
+            executor._batch_split_map[batch_id] = {
+                cancelled_id: "request-cancelled",
+                active_id: "request-active",
+            }
+        cancelled_fut = executor.wait_output_ready(cancelled_id)
+        active_fut = executor.wait_output_ready(active_id)
+        assert cancelled_fut.cancel()
+
+        msg = AsyncDiffusionOutput(
+            kind=AsyncOutputKind.OUTPUT_READY,
+            async_output_id=batch_id,
+            output=BatchRunnerOutput(
+                runner_outputs=[
+                    RunnerOutput(
+                        request_id="request-cancelled",
+                        result=DiffusionOutput(output="late"),
+                    ),
+                    RunnerOutput(
+                        request_id="request-active",
+                        result=DiffusionOutput(output="ready"),
+                    ),
+                ],
+            ),
+        )
+        _feed_one_msg_to_pump(executor, msg)
+
+        assert cancelled_id not in executor._completed_outputs
+        assert active_fut.result(timeout=1).output == "ready"
+
+    def test_output_ready_cache_registration_is_atomic_with_waiter(self, mocker):
+        executor = _make_executor()
+        async_output_id = "abc123"
+        output = DiffusionOutput(output="ready")
+        msg = AsyncDiffusionOutput(
+            kind=AsyncOutputKind.OUTPUT_READY,
+            async_output_id=async_output_id,
+            output=output,
+        )
+        real_future = concurrent.futures.Future
+        cache_future_started = threading.Event()
+        release_cache_future = threading.Event()
+        future_calls = 0
+
+        def future_factory():
+            nonlocal future_calls
+            future_calls += 1
+            if future_calls == 1:
+                cache_future_started.set()
+                assert release_cache_future.wait(timeout=1)
+            return real_future()
+
+        mocker.patch(
+            "vllm_omni.diffusion.executor.multiproc_executor.concurrent.futures.Future",
+            side_effect=future_factory,
+        )
+        pump_thread = threading.Thread(
+            target=_feed_one_msg_to_pump,
+            args=(executor, msg),
+            daemon=True,
+        )
+        pump_thread.start()
+        assert cache_future_started.wait(timeout=1)
+
+        waiter_result = {}
+        waiter_thread = threading.Thread(
+            target=lambda: waiter_result.setdefault(
+                "future",
+                executor.wait_output_ready(async_output_id),
+            ),
+            daemon=True,
+        )
+        waiter_thread.start()
+        time.sleep(0.05)
+        release_cache_future.set()
+        pump_thread.join(timeout=2)
+        waiter_thread.join(timeout=2)
+
+        fut = waiter_result["future"]
+        assert fut.done()
+        assert fut.result(timeout=1) is output
+        assert async_output_id not in executor._output_futures
 
 
 class TestShutdownCleansUpFutures:
