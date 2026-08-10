@@ -58,10 +58,54 @@ def test_tiny_transformer_depth_zero_forward_shape():
     assert torch.isfinite(out).all()
 
 
-def test_packed_attention_uses_sdpa_fallback_without_flash_varlen(monkeypatch):
+def test_packed_attention_mask_excludes_sp_padding_tail():
     from vllm_omni.diffusion.models.lingbot_video import lingbot_video_transformer as module
 
-    monkeypatch.setattr(module, "flash_attn_varlen_func_v3", None)
+    mask = module._packed_block_attention_mask([2, 3], torch.device("cpu"), total_seq_len=8)
+
+    assert mask.shape == (1, 1, 8, 8)
+    assert not mask[..., 5:].any()
+    assert not mask[..., 5:, :].any()
+
+
+def test_tiny_transformer_packs_variable_text_lengths():
+    model = _tiny_transformer()
+    hidden_states = torch.randn(2, 2, 1, 2, 2)
+    timestep = torch.tensor([300.0, 300.0])
+    encoder_hidden_states = torch.randn(2, 3, 8)
+    encoder_attention_mask = torch.tensor([[1, 1, 1], [1, 1, 0]])
+
+    with torch.no_grad():
+        out = model(
+            hidden_states,
+            timestep,
+            encoder_hidden_states,
+            encoder_attention_mask=encoder_attention_mask,
+            return_dict=False,
+        )[0]
+
+    assert out.shape == hidden_states.shape
+    assert torch.isfinite(out).all()
+
+
+def test_transformer_exposes_standard_sp_plan():
+    from vllm_omni.diffusion.distributed.sp_plan import validate_sp_plan
+    from vllm_omni.diffusion.models.lingbot_video import LingBotVideoTransformer3DModel
+
+    model = _tiny_transformer()
+    plan = LingBotVideoTransformer3DModel._sp_plan
+    validate_sp_plan(plan)
+
+    assert set(plan) == {"sp_input_boundary", "sp_output_boundary"}
+    input_specs = plan["sp_input_boundary"]
+    assert all(spec.auto_pad for spec in input_specs.values())
+    assert model.sp_input_boundary is not None
+    assert model.sp_output_boundary is not None
+
+
+def test_packed_attention_uses_sdpa_after_standard_attention_resharding(monkeypatch):
+    from vllm_omni.diffusion.models.lingbot_video import lingbot_video_transformer as module
+
     attn = module.LingBotVideoAttention(
         hidden_size=8,
         num_heads=2,
@@ -78,13 +122,7 @@ def test_packed_attention_uses_sdpa_fallback_without_flash_varlen(monkeypatch):
     monkeypatch.setattr(attn.attn.sdpa_fallback, "forward", fake_sdpa_forward)
     x = torch.randn(1, 5, 8)
     rotary = torch.ones(1, 5, 2, dtype=torch.complex64)
-    packed_indices = {
-        "cu_seqlens_kv": torch.tensor([0, 2, 5], dtype=torch.int32),
-        "max_seqlen_in_batch_kv": 3,
-        "attention_mask": module._packed_block_attention_mask([2, 3], x.device),
-    }
-
-    out = attn(x, rotary, packed_indices=packed_indices)
+    out = attn(x, rotary, attention_mask=module._packed_block_attention_mask([2, 3], x.device))
 
     assert out.shape == x.shape
     mask = captured["mask"]
@@ -150,6 +188,101 @@ def test_router_group_limited_topk_uses_bias_corrected_choice():
     low_score, high_score = sorted(top_scores[0].tolist())
     assert low_score < 0.8
     assert high_score > 1.7
+
+
+def test_router_uses_explicit_global_padded_m(monkeypatch):
+    from vllm_omni.diffusion.models.lingbot_video import lingbot_video_transformer as module
+
+    router = module.LingBotVideoRouter(
+        hidden_size=4,
+        num_experts=4,
+        top_k=2,
+        score_func="sigmoid",
+        norm_topk_prob=True,
+        n_group=2,
+        topk_group=1,
+        route_scale=1.0,
+    )
+    with torch.no_grad():
+        router.weight.copy_(
+            torch.tensor(
+                [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.5, 0.0, 0.0, 0.0],
+                    [-0.5, 0.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                ]
+            )
+        )
+        router.e_score_correction_bias.zero_()
+
+    tokens = torch.tensor([[1.0, 0.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0]])
+    expected_indices, expected_scores = router(tokens)
+    captured = []
+    original = router._pad_to_m_linear
+
+    def capture_target_m(tokens, weight, target_m):
+        captured.append((int(tokens.shape[0]), target_m))
+        return original(tokens, weight, target_m)
+
+    monkeypatch.setattr(router, "_pad_to_m_linear", capture_target_m)
+    actual_indices, actual_scores = router(tokens, target_m=8)
+
+    assert captured == [(2, 8)]
+    torch.testing.assert_close(actual_indices, expected_indices)
+    torch.testing.assert_close(actual_scores, expected_scores)
+
+
+def test_transformer_passes_global_padded_m_to_local_moe_block(monkeypatch):
+    from types import SimpleNamespace
+
+    from vllm_omni.diffusion.forward_context import get_forward_context, set_forward_context
+
+    model = _tiny_transformer(
+        depth=1,
+        num_experts=4,
+        num_experts_per_tok=2,
+        moe_intermediate_size=8,
+        n_group=2,
+        topk_group=1,
+    )
+    captured = []
+
+    def fake_sp_boundary(joint, rotary, temb_input, temb6, token_validity):
+        get_forward_context().sp_padding_size = 1
+        return (
+            joint[:, :4],
+            rotary[:, :4],
+            temb_input[:, :4],
+            temb6[:, :4],
+            token_validity[:, :4],
+        )
+
+    def fake_block(
+        x,
+        temb6,
+        rotary_emb,
+        attention_mask=None,
+        moe_padding_mask=None,
+        moe_router_target_m=None,
+    ):
+        captured.append((moe_router_target_m, tuple(x.shape)))
+        return x
+
+    monkeypatch.setattr(model.sp_input_boundary, "forward", fake_sp_boundary)
+    monkeypatch.setattr(model.blocks[0], "forward", fake_block)
+    diffusion_config = SimpleNamespace(parallel_config=SimpleNamespace(sequence_parallel_size=2, ring_degree=1))
+    with set_forward_context(omni_diffusion_config=diffusion_config), torch.no_grad():
+        output = model(
+            torch.randn(1, 2, 1, 2, 2),
+            torch.tensor([300.0]),
+            torch.randn(1, 3, 8),
+            encoder_attention_mask=torch.ones(1, 3, dtype=torch.long),
+            return_dict=False,
+        )[0]
+
+    assert captured == [(8, (1, 4, 16))]
+    assert output.shape == (1, 2, 1, 2, 2)
 
 
 def test_sparse_moe_block_masks_padding_tokens():

@@ -121,6 +121,8 @@ class AttentionMetadata:
     #     the packed cu_seqlens tensors.
     #   "valid_kv_length": int — contiguous valid K/V prefix length for a
     #     backend that advertises supports_prefix_kv_slicing.
+    #   "force_sdpa": bool - run the common SDPA fallback after any parallel
+    #     Q/K/V resharding, for masks unsupported by the selected fused backend.
 
     # Piecewise attention metadata (mixed causal/full masks).
     # full_attn_spans: per-sample [start, end) spans in global coordinates using full attention.

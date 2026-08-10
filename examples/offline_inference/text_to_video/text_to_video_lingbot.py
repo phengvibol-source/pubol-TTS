@@ -34,6 +34,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--fps", type=int, default=24)
     parser.add_argument("--output-type", choices=["pt", "np"], default="pt")
     parser.add_argument("--batch-cfg", action="store_true")
+    parser.add_argument("--vae-use-tiling", action="store_true")
+    parser.add_argument("--vae-tile-height", type=int, help="VAE tile height in decoded sample pixels.")
+    parser.add_argument("--vae-tile-width", type=int, help="VAE tile width in decoded sample pixels.")
+    parser.add_argument("--vae-tile-stride-height", type=int, help="VAE tile height stride in sample pixels.")
+    parser.add_argument("--vae-tile-stride-width", type=int, help="VAE tile width stride in sample pixels.")
+    parser.add_argument("--ulysses-degree", type=int, default=1, help="Ulysses sequence-parallel degree.")
+    parser.add_argument(
+        "--ring-degree",
+        type=int,
+        default=1,
+        help="Ring degree; LingBot requires divisible, unmasked sequences when greater than one.",
+    )
+    parser.add_argument("--ulysses-mode", choices=["strict", "advanced_uaa"], default="strict")
     return parser.parse_args()
 
 
@@ -83,11 +96,28 @@ def _to_frame_array(video: Any) -> np.ndarray:
 def main() -> None:
     args = parse_args()
     generator = torch.Generator(device=current_omni_platform.device_type).manual_seed(args.seed)
+    tile_overrides = {
+        key: value
+        for key, value in (
+            ("tile_sample_min_height", args.vae_tile_height),
+            ("tile_sample_min_width", args.vae_tile_width),
+            ("tile_sample_stride_height", args.vae_tile_stride_height),
+            ("tile_sample_stride_width", args.vae_tile_stride_width),
+        )
+        if value is not None
+    }
+    model_config = {"lingbot_vae_tiling": {"base": tile_overrides}} if tile_overrides else {}
     omni = Omni(
         model=args.model,
         model_class_name="LingBotVideoPipeline",
+        model_config=model_config,
         flow_shift=args.flow_shift,
-        parallel_config=DiffusionParallelConfig(),
+        parallel_config=DiffusionParallelConfig(
+            ulysses_degree=args.ulysses_degree,
+            ring_degree=args.ring_degree,
+            ulysses_mode=args.ulysses_mode,
+        ),
+        vae_use_tiling=args.vae_use_tiling,
     )
 
     prompt: dict[str, Any] = {
