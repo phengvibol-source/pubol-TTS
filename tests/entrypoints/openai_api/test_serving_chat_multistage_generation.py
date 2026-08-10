@@ -91,3 +91,42 @@ def test_build_multistage_generation_inputs_applies_stage_specific_overrides(ser
     assert engine.default_sampling_params_list[1].lora_request is None
     assert engine.default_sampling_params_list[2].resolution == 640
     assert engine.default_sampling_params_list[2].lora_request is None
+
+
+def test_build_multistage_generation_inputs_formats_hunyuan_image3_it2i_prompt(serving_chat):
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    engine = SimpleNamespace(
+        stage_configs=[
+            SimpleNamespace(
+                stage_type="llm",
+                is_comprehension=True,
+                engine_args=SimpleNamespace(model_arch="HunyuanImage3ForCausalMM"),
+            ),
+            SimpleNamespace(stage_type="diffusion", is_comprehension=False),
+        ],
+        default_sampling_params_list=[
+            SamplingParams(temperature=0.0, seed=11),
+            OmniDiffusionSamplingParams(),
+        ],
+    )
+    reference_image = Image.new("RGB", (24, 24), color="green")
+    gen_params = OmniDiffusionSamplingParams(height=768, width=1024, seed=42)
+
+    engine_prompt, sampling_params_list = OmniOpenAIServingChat._build_multistage_generation_inputs(
+        serving_chat,
+        engine=engine,
+        prompt="将背景更改为森林",
+        extra_body={},
+        reference_images=[reference_image],
+        gen_params=gen_params,
+    )
+
+    assert engine_prompt["modalities"] == ["image"]
+    assert engine_prompt["multi_modal_data"]["image"] is reference_image
+    assert engine_prompt["multi_modal_uuids"] == {"image": ["img-image-0"]}
+    assert engine_prompt["use_system_prompt"] == "en_unified"
+    assert "<|startoftext|>" in engine_prompt["prompt"]
+    assert "User: <img>将背景更改为森林" in engine_prompt["prompt"]
+    assert engine_prompt["prompt"].endswith("\n\nAssistant: <think>")
+    assert sampling_params_list[0].seed == 42

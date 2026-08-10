@@ -99,7 +99,7 @@ def ar2diffusion(
         # Forward multimodal data (original image for IT2I conditioning)
         mm_data = original_prompt.get("multi_modal_data")
         if mm_data:
-            pil_image = mm_data.get("image")
+            pil_image = mm_data.get("image") or mm_data.get("img2img")
             if pil_image is None:
                 images = mm_data.get("images")
                 if images:
@@ -114,7 +114,14 @@ def ar2diffusion(
                 diffusion_input["extra"]["ar_multimodal_output"] = mm_output
 
         # Forward sampling params
-        for key in ["seed", "num_inference_steps", "guidance_scale", "negative_prompt"]:
+        for key in [
+            "seed",
+            "num_inference_steps",
+            "guidance_scale",
+            "negative_prompt",
+            "use_system_prompt",
+            "system_prompt",
+        ]:
             if key in original_prompt:
                 diffusion_input[key] = original_prompt[key]
 

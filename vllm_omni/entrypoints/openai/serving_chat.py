@@ -2134,6 +2134,26 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         stage_configs = getattr(engine, "stage_configs", None) or []
         default_params_list = get_default_sampling_params_list(engine)
 
+        def _get_stage_value(stage: Any, key: str) -> Any:
+            if isinstance(stage, dict):
+                if key in stage:
+                    return stage[key]
+                engine_args = stage.get("engine_args")
+            else:
+                if hasattr(stage, key):
+                    return getattr(stage, key)
+                engine_args = getattr(stage, "engine_args", None)
+
+            if isinstance(engine_args, dict):
+                return engine_args.get(key)
+            if engine_args is not None and hasattr(engine_args, key):
+                return getattr(engine_args, key)
+            return None
+
+        is_hunyuan_image3 = any(
+            _get_stage_value(stage, "model_arch") == "HunyuanImage3ForCausalMM" for stage in stage_configs
+        )
+
         height = gen_params.height
         width = gen_params.width
         seed = gen_params.seed
@@ -2152,7 +2172,16 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
         engine_prompt_data: dict[str, Any] | None = None
         modalities = ["image"]
         if reference_images:
-            if len(reference_images) == 1:
+            if is_hunyuan_image3:
+                from vllm_omni.diffusion.models.hunyuan_image3.prompt_utils import build_prompt
+
+                prompt = build_prompt(prompt, task="it2i_think", sys_type="en_unified")
+                if len(reference_images) == 1:
+                    engine_prompt_data = {"image": reference_images[0]}
+                else:
+                    engine_prompt_data = {"image": reference_images}
+                modalities = ["image"]
+            elif len(reference_images) == 1:
                 engine_prompt_data = {"img2img": reference_images[0]}
                 modalities = ["img2img"]
             else:
@@ -2160,6 +2189,8 @@ class OmniOpenAIServingChat(OpenAIServingChat, AudioMixin):
 
         engine_prompt: OmniTextPrompt = {"prompt": prompt}
         engine_prompt["modalities"] = modalities
+        if reference_images and is_hunyuan_image3:
+            engine_prompt["use_system_prompt"] = "en_unified"
         if negative_prompt is not None:
             engine_prompt["negative_prompt"] = negative_prompt
 
